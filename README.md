@@ -1,16 +1,18 @@
 # 🟢 SLIME N SCANNER (v2.0 — Accuracy-First)
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&amp;logo=python&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/License-MIT-green?style=for-the-badge&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=for-the-badge&quot;/&gt;
-  &lt;img src=&quot;https://www.google.com/search?q=https://img.shields.io/badge/NVD-CVE%25202.0-red%3Fstyle%3Dfor-the-badge&quot;/&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&logo=python" alt="Python 3.8+"/>
+  <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="MIT License"/>
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=for-the-badge" alt="Supported Platforms"/>
+  <img src="https://img.shields.io/badge/NVD-CVE%202.0-red?style=for-the-badge" alt="NVD CVE 2.0"/>
+</p>
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;b&gt;Evidence-Driven Network Reconnaissance &amp;amp; Vulnerability Assessment Scanner&lt;/b&gt;&lt;br/&gt;
+<p align="center">
+  <strong>Evidence-Driven Network Reconnaissance &amp; Vulnerability Assessment Scanner</strong><br/>
   DNS Resolution • Port-State Classification • Protocol Fingerprinting • TLS Inspection • NVD CVE Applicability
-&lt;/p&gt;
+</p>
+
+---
 
 ## Design Philosophy
 
