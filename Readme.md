@@ -1,16 +1,8 @@
-# 🟢 SLIME N SCANNER (v2.0 — Accuracy-First)
+🟢 SLIME N SCANNER (v2.0 — Accuracy-First)
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&amp;logo=python&quot; alt=&quot;Python 3.8+&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/License-MIT-green?style=for-the-badge&quot; alt=&quot;MIT License&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=for-the-badge&quot; alt=&quot;Supported Platforms&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/NVD-CVE%202.0-red?style=for-the-badge&quot; alt=&quot;NVD CVE 2.0&quot;/&gt;
-&lt;/p&gt;
+Evidence-Driven Network Reconnaissance & Vulnerability Assessment Scanner
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;strong&gt;Evidence-Driven Network Reconnaissance &amp;amp; Vulnerability Assessment Scanner&lt;/strong&gt;&lt;br/&gt;
-  DNS Resolution • Port-State Classification • Protocol Fingerprinting • TLS Inspection • Banner OS Hints • NVD CVE Applicability
-&lt;/p&gt;
+DNS Resolution • Port-State Classification • Protocol Fingerprinting • TLS Inspection • Banner OS Hints • NVD CVE Applicability
 
 ---
 
