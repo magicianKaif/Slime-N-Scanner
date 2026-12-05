@@ -73,7 +73,13 @@ except ImportError:
 
 try:
     from cryptography import x509
-    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric import dsa, ec, padding, rsa
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519, ed448
+    except ImportError:  # pragma: no cover - older cryptography fallback
+        ed25519 = None  # type: ignore[assignment]
+        ed448 = None  # type: ignore[assignment]
     HAS_CRYPTOGRAPHY = True
 except ImportError:
     HAS_CRYPTOGRAPHY = False
@@ -839,6 +845,51 @@ def _match_hostname_pattern(pattern: str, hostname: str) -> bool:
     return False
 
 
+def _verify_self_signed_signature(cert: "x509.Certificate") -> Tuple[Any, bool, Optional[str]]:
+    """Cryptographically verify whether a self-issued certificate is self-signed.
+
+    Returns (self_signed_value, verified_bool, error_or_reason) where
+    self_signed_value is True, False, or "UNKNOWN".
+    """
+    try:
+        pub = cert.public_key()
+        hash_alg = cert.signature_hash_algorithm
+        if isinstance(pub, rsa.RSAPublicKey):
+            sig_params = getattr(cert, "signature_algorithm_parameters", None)
+            if isinstance(sig_params, padding.PSS):
+                if hash_alg is None:
+                    return "UNKNOWN", False, "RSA-PSS signature missing hash algorithm"
+                pub.verify(cert.signature, cert.tbs_certificate_bytes, sig_params, hash_alg)
+            elif sig_params is None or isinstance(sig_params, padding.PKCS1v15):
+                if hash_alg is None:
+                    return "UNKNOWN", False, "RSA signature missing hash algorithm"
+                pub.verify(cert.signature, cert.tbs_certificate_bytes, padding.PKCS1v15(), hash_alg)
+            else:
+                return "UNKNOWN", False, f"Unsupported RSA padding: {type(sig_params).__name__}"
+            return True, True, None
+        if isinstance(pub, ec.EllipticCurvePublicKey):
+            if hash_alg is None:
+                return "UNKNOWN", False, "ECDSA signature missing hash algorithm"
+            pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(hash_alg))
+            return True, True, None
+        if isinstance(pub, dsa.DSAPublicKey):
+            if hash_alg is None:
+                return "UNKNOWN", False, "DSA signature missing hash algorithm"
+            pub.verify(cert.signature, cert.tbs_certificate_bytes, hash_alg)
+            return True, True, None
+        if ed25519 is not None and isinstance(pub, ed25519.Ed25519PublicKey):
+            pub.verify(cert.signature, cert.tbs_certificate_bytes)
+            return True, True, None
+        if ed448 is not None and isinstance(pub, ed448.Ed448PublicKey):
+            pub.verify(cert.signature, cert.tbs_certificate_bytes)
+            return True, True, None
+        return "UNKNOWN", False, f"Unsupported public key type: {type(pub).__name__}"
+    except InvalidSignature:
+        return False, True, "Certificate is self-issued but signature verification failed"
+    except (UnsupportedAlgorithm, ValueError, TypeError, NotImplementedError) as exc:
+        return "UNKNOWN", False, f"Signature verification unsupported or failed: {exc}"
+
+
 def _extract_cert_with_cryptography(der_bytes: bytes, hostname: Optional[str], ip: str) -> Dict[str, Any]:
     cert = x509.load_der_x509_certificate(der_bytes)
     def _oid_label(oid):
@@ -850,7 +901,9 @@ def _extract_cert_with_cryptography(der_bytes: bytes, hostname: Optional[str], i
     not_before_dt = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
     not_after_dt = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
     now_dt = datetime.now(timezone.utc)
-    is_expired = now_dt > not_after_dt or now_dt < not_before_dt
+    is_expired = now_dt > not_after_dt
+    not_yet_valid = now_dt < not_before_dt
+    currently_valid = (not is_expired) and (not not_yet_valid)
 
     sans: List[str] = []
     dns_sans: List[str] = []
@@ -868,17 +921,13 @@ def _extract_cert_with_cryptography(der_bytes: bytes, hostname: Optional[str], i
     except x509.ExtensionNotFound:
         pass
 
-    self_signed = cert.issuer == cert.subject
-    if self_signed:
-        try:
-            pub = cert.public_key()
-            if isinstance(pub, rsa.RSAPublicKey):
-                pub.verify(cert.signature, cert.tbs_certificate_bytes, padding.PKCS1v15(), cert.signature_hash_algorithm)
-            elif isinstance(pub, ec.EllipticCurvePublicKey):
-                pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(cert.signature_hash_algorithm))
-        except Exception:
-            # Issuer == Subject even if signature check uses unsupported algorithm
-            pass
+    self_issued = cert.issuer == cert.subject
+    if self_issued:
+        self_signed, self_signed_verified, self_signed_error = _verify_self_signed_signature(cert)
+    else:
+        self_signed = False
+        self_signed_verified = True
+        self_signed_error = None
 
     hostname_matched: Optional[bool] = None
     if hostname:
@@ -896,8 +945,13 @@ def _extract_cert_with_cryptography(der_bytes: bytes, hostname: Optional[str], i
         "not_before": not_before_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "not_after": not_after_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "is_expired": is_expired,
+        "not_yet_valid": not_yet_valid,
+        "currently_valid": currently_valid,
         "sans": sans,
+        "self_issued": self_issued,
         "self_signed": self_signed,
+        "self_signed_verified": self_signed_verified,
+        "self_signed_error": self_signed_error,
         "hostname_matched": hostname_matched,
     }
 
@@ -929,7 +983,12 @@ def inspect_tls(
         "trust_error": None,
         "hostname_matched": None,
         "is_expired": None,
+        "not_yet_valid": None,
+        "currently_valid": None,
+        "self_issued": None,
         "self_signed": None,
+        "self_signed_verified": None,
+        "self_signed_error": None,
         "subject": None,
         "issuer": None,
         "not_before": None,
@@ -1345,20 +1404,72 @@ def parse_service_response(
             "raw_evidence": headers_part[:240],
         }
 
-    # 3. FTP / SMTP (220 greeting)
+    # 3. SMTP EHLO response (250- / 250 )
+    if probe_name == "smtp_ehlo" and re.match(r"^250[- ]", text):
+        proto = "SMTPS" if is_tls else "SMTP"
+        prod, ver = None, None
+        for pat, name in (
+            (r"\bPostfix\b", "Postfix"),
+            (r"\bExim\s+([\d.]+)", "Exim"),
+        ):
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                prod = name
+                ver = m.group(1) if m.lastindex and m.group(1) else None
+                break
+        return {
+            "observed_protocol": proto,
+            "identified_product": prod,
+            "detected_version": ver,
+            "detection_method": "protocol_parser",
+            "confidence": CONF_HIGH if prod else CONF_MEDIUM,
+            "raw_evidence": text[:200],
+        }
+
+    # 4. FTP / SMTP (220 greeting — never assume generic 220 is FTP)
     if re.match(r"^220[- ]", text):
-        is_smtp = probe_name == "smtp_ehlo" or "ESMTP" in text.upper() or "SMTP" in text.upper()
-        proto = "SMTPS" if (is_smtp and is_tls) else ("SMTP" if is_smtp else "FTP")
-        ftp_smtp_patterns = [
+        smtp_patterns = [
+            (r"\bPostfix\b", "Postfix"),
+            (r"\bExim\s+([\d.]+)", "Exim"),
+        ]
+        ftp_patterns = [
             (r"\bvsftpd\s+([\d.]+)", "vsftpd"),
             (r"\bProFTPD\s+([\d.]+)", "ProFTPD"),
             (r"\bFileZilla\s+Server\s+([\d.]+)", "FileZilla Server"),
             (r"\bPure-FTPd\b(?:\s+([\d.]+))?", "Pure-FTPd"),
-            (r"\bPostfix\b", "Postfix"),
-            (r"\bExim\s+([\d.]+)", "Exim"),
         ]
+
+        is_smtp = (
+            probe_name == "smtp_ehlo"
+            or bool(re.search(r"\bE?SMTP\b", text, re.IGNORECASE))
+            or any(re.search(pat, text, re.IGNORECASE) for pat, _ in smtp_patterns)
+        )
+        is_ftp = (
+            not is_smtp
+            and (
+                bool(re.search(r"\bFTP\b", text, re.IGNORECASE))
+                or any(re.search(pat, text, re.IGNORECASE) for pat, _ in ftp_patterns)
+            )
+        )
+
+        if is_smtp:
+            proto = "SMTPS" if is_tls else "SMTP"
+            patterns = smtp_patterns
+        elif is_ftp:
+            proto = "FTPS" if is_tls else "FTP"
+            patterns = ftp_patterns
+        else:
+            return {
+                "observed_protocol": "GENERIC_220",
+                "identified_product": None,
+                "detected_version": None,
+                "detection_method": "protocol_parser",
+                "confidence": CONF_UNKNOWN,
+                "raw_evidence": text[:200],
+            }
+
         prod, ver = None, None
-        for pat, name in ftp_smtp_patterns:
+        for pat, name in patterns:
             m = re.search(pat, text, re.IGNORECASE)
             if m:
                 prod = name
@@ -1537,6 +1648,8 @@ def fingerprint_service(
                 probe_sequence.append(("redis_info", b"INFO server\r\n"))
                 probe_sequence.append(("memcached_version", b"version\r\n"))
 
+        ambiguous_fallback: Optional[Dict[str, Any]] = None
+        ambiguous_probe = "none"
         for p_name, p_bytes in probe_sequence:
             raw = _send_probe(ip, port, timeout, p_bytes, use_tls=False)
             # Detect TLS ServerHello / Alert if server expects TLS on non-standard port
@@ -1549,9 +1662,17 @@ def fingerprint_service(
                     break
             candidate = parse_service_response(raw, p_name, is_tls=False)
             if candidate:
+                if candidate.get("observed_protocol") == "GENERIC_220":
+                    if ambiguous_fallback is None:
+                        ambiguous_fallback = candidate
+                        ambiguous_probe = p_name
+                    continue
                 parsed = candidate
                 probe_used = p_name
                 break
+        if parsed is None and ambiguous_fallback is not None:
+            parsed = ambiguous_fallback
+            probe_used = ambiguous_probe
 
         # If plaintext yielded nothing on an unknown/alt port, check if TLS is spoken
         if not parsed and not tls_info.get("tls_detected") and not try_tls_first:
@@ -1722,30 +1843,81 @@ def build_cpe_23(vendor: str, product: str, version: str) -> str:
     return f"cpe:2.3:a:{v_esc}:{p_esc}:{ver_esc}:*:*:*:*:*:*:*"
 
 
+# Three-valued logic outcomes for CPE applicability
+COND_TRUE = "TRUE"
+COND_FALSE = "FALSE"
+COND_UNKNOWN = "UNKNOWN"
+
 # Pre-release markers rank BELOW the final release; other alpha suffixes (OpenSSH 'p')
 # rank ABOVE it. NVD ranges such as "before 1.0.0" depend on this ordering.
-_PRERELEASE_TAGS = {"alpha", "beta", "rc", "pre", "preview", "dev", "snapshot", "test", "a", "b"}
+_PRERELEASE_TAGS = {"alpha", "beta", "rc", "pre", "preview", "dev", "snapshot"}
+_DISTRO_REVISION_RE = re.compile(
+    r"(?:~deb\d*|~ubuntu|\+dfsg|\+deb\d*|\.el\d+|\.fc\d+|ubuntu\d*|debian\d*|amzn\d*|alpine\d*)",
+    re.IGNORECASE,
+)
 
 
-def normalize_version_tokens(version: str) -> List[Tuple[int, Any]]:
-    """Tokenize a version into (rank, value): -1 prerelease, 0 numeric, 1 patch tag."""
+def _has_unsupported_or_distro_revision(version: str) -> bool:
+    v = version.strip()
+    if not v or v in ("*", "-") or v.lower() in ("unknown", "n/a", "none", "latest"):
+        return True
+    if any(ch.isspace() for ch in v):
+        return True
+    if not re.search(r"\d", v):
+        return True
+    if ":" in v:  # epoch prefix (e.g. 1:2.4.54)
+        return True
+    if _DISTRO_REVISION_RE.search(v):
+        return True
+    if not re.match(r"^[0-9A-Za-z._+~-]+$", v):
+        return True
+    # Pure hex SHA / build hash >= 16 chars without dots
+    if "." not in v and re.match(r"^[0-9a-fA-F]{16,}$", v):
+        return True
+    return False
+
+
+def normalize_version_tokens(version: str) -> Optional[List[Tuple[int, Any]]]:
+    """Tokenize a version into (rank, value): -1 prerelease, 0 numeric, 1 patch tag.
+
+    Returns None when the version string is malformed or uses an unsupported/distro-specific format.
+    """
+    if _has_unsupported_or_distro_revision(version):
+        return None
     cleaned = version.strip().lower()
+    # Strip build metadata (+...) if present, or treat as non-comparable if ambiguous
+    if "+" in cleaned:
+        return None
     parts = re.findall(r"\d+|[a-z]+", cleaned)
+    if not parts:
+        return None
     tokens: List[Tuple[int, Any]] = []
-    for part in parts:
+    for idx, part in enumerate(parts):
         if part.isdigit():
             tokens.append((0, int(part)))
         elif part in _PRERELEASE_TAGS:
             tokens.append((-1, part))
-        else:
+        elif len(part) == 1 or (part.startswith("p") and part[1:].isdigit()):
+            # Single-letter patch (e.g. OpenSSL 1.1.1k) or OpenSSH 'p1'
             tokens.append((1, part))
+        else:
+            # Unrecognized multi-letter tag (e.g. 'custom', 'nightly', 'foo')
+            return None
     return tokens
 
 
-def compare_versions(v1: str, v2: str) -> int:
-    """Return -1 if v1 < v2, 0 if v1 == v2, 1 if v1 > v2."""
-    t1 = normalize_version_tokens(v1)
-    t2 = normalize_version_tokens(v2)
+def compare_versions(v1: str, v2: str) -> Optional[int]:
+    """Return -1 if v1 < v2, 0 if v1 == v2, 1 if v1 > v2, or None if ambiguous/unsupported."""
+    c1 = (v1 or "").strip()
+    c2 = (v2 or "").strip()
+    if not c1 or not c2 or c1 in ("*", "-") or c2 in ("*", "-"):
+        return None
+    if c1.lower() == c2.lower() and not _has_unsupported_or_distro_revision(c1):
+        return 0
+    t1 = normalize_version_tokens(c1)
+    t2 = normalize_version_tokens(c2)
+    if t1 is None or t2 is None:
+        return None
     max_len = max(len(t1), len(t2))
     for i in range(max_len):
         a = t1[i] if i < len(t1) else (0, 0)
@@ -1757,24 +1929,81 @@ def compare_versions(v1: str, v2: str) -> int:
     return 0
 
 
-def _parse_cpe_23_uri(cpe_uri: str) -> Optional[Tuple[str, str, str]]:
-    """Extract (vendor, product, version) from a CPE 2.3 string."""
-    parts = re.split(r"(?<!\\):", cpe_uri)
-    if len(parts) < 6 or parts[0] != "cpe" or parts[1] != "2.3":
+def _split_cpe_23_fields(cpe_uri: str) -> Optional[List[str]]:
+    """Split a CPE 2.3 formatted string on unescaped colons, handling escaped backslashes."""
+    if not isinstance(cpe_uri, str) or not cpe_uri:
         return None
-    return parts[3].lower(), parts[4].lower(), parts[5].lower()
+    fields: List[str] = []
+    buf: List[str] = []
+    i = 0
+    n = len(cpe_uri)
+    while i < n:
+        ch = cpe_uri[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None  # dangling escape
+            buf.append(ch)
+            buf.append(cpe_uri[i + 1])
+            i += 2
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    fields.append("".join(buf))
+    if len(fields) != 13:
+        return None
+    if fields[0] != "cpe" or fields[1] != "2.3":
+        return None
+    if any(f == "" for f in fields):
+        return None
+    if fields[2].lower() not in ("a", "o", "h"):
+        return None
+    return fields
 
 
-# Internal reason tags: human-readable in reports, machine-checkable when
-# deciding whether an applicability result is positive, negative or uncertain.
-_REASON_POSITIVE = "MATCHED:"
-_REASON_EXCLUSION_NOT_APPLICABLE = "EXCLUSION-NOT-APPLICABLE:"
-_REASON_EXCLUSION_APPLIES = "EXCLUSION-APPLIES:"
-_REASON_EXCLUSION_UNVERIFIED = "EXCLUSION-UNVERIFIED:"
+def _unescape_cpe_value(val: str) -> str:
+    """Unescape CPE 2.3 backslash-escaped characters for comparison."""
+    out: List[str] = []
+    i = 0
+    n = len(val)
+    while i < n:
+        if val[i] == "\\" and i + 1 < n:
+            out.append(val[i + 1])
+            i += 2
+        else:
+            out.append(val[i])
+            i += 1
+    return "".join(out)
+
+
+def _parse_cpe_23_components(cpe_uri: str) -> Optional[Dict[str, str]]:
+    """Parse and validate all 13 fields of a CPE 2.3 formatted string."""
+    fields = _split_cpe_23_fields(cpe_uri)
+    if fields is None:
+        return None
+    keys = (
+        "part", "vendor", "product", "version", "update", "edition",
+        "language", "sw_edition", "target_sw", "target_hw", "other",
+    )
+    return {k: fields[idx + 2].lower() for idx, k in enumerate(keys)}
+
+
+def _parse_cpe_23_uri(cpe_uri: str) -> Optional[Tuple[str, str, str]]:
+    """Extract (vendor, product, version) from a validated CPE 2.3 string."""
+    comp = _parse_cpe_23_components(cpe_uri)
+    if comp is None:
+        return None
+    return (
+        _unescape_cpe_value(comp["vendor"]),
+        _unescape_cpe_value(comp["product"]),
+        _unescape_cpe_value(comp["version"]),
+    )
+
 
 # Canonical banner OS hint -> CPE 2.3 vendor/product aliases (OS part only).
-# Versions are intentionally not compared: a banner reveals the OS family,
-# not whether a vendor backport has been installed.
 _OS_CPE_ALIASES: Dict[str, Set[str]] = {
     "ubuntu": {"canonical", "ubuntu", "ubuntu_linux"},
     "debian": {"debian", "debian_linux"},
@@ -1790,16 +2019,11 @@ def _normalize_os_hint(value: str) -> str:
 
 
 def _os_matches_cpe(detected_os: Optional[str], cpe_uri: str) -> Optional[bool]:
-    """Decide an NVD OS (``part='o'``) CPE from a banner-derived OS hint.
-
-    Returns True/False when the CPE is an OS requirement decidable from the
-    hint, and None when the CPE is not an OS requirement or the hint is
-    unknown. Unknown hints stay indeterminate rather than causing a guess.
-    """
+    """Inspect an OS (part='o') CPE against a banner-derived OS hint (supporting evidence only)."""
     if not detected_os:
         return None
-    parts = re.split(r"(?<!\\):", cpe_uri)
-    if len(parts) < 6 or parts[0] != "cpe" or parts[1] != "2.3" or parts[2].lower() != "o":
+    comp = _parse_cpe_23_components(cpe_uri)
+    if comp is None or comp["part"] != "o":
         return None
 
     hint = _normalize_os_hint(str(detected_os))
@@ -1807,7 +2031,8 @@ def _os_matches_cpe(detected_os: Optional[str], cpe_uri: str) -> Optional[bool]:
     if os_key is None:
         return None
 
-    vendor, product = parts[3].lower(), parts[4].lower()
+    vendor = _unescape_cpe_value(comp["vendor"])
+    product = _unescape_cpe_value(comp["product"])
     aliases = _OS_CPE_ALIASES[os_key]
     if vendor in aliases or product in aliases:
         return True
@@ -1816,47 +2041,112 @@ def _os_matches_cpe(detected_os: Optional[str], cpe_uri: str) -> Optional[bool]:
     return False
 
 
+def _combine_three_valued(op: str, values: Sequence[str]) -> str:
+    if not values:
+        return COND_UNKNOWN
+    if op == "AND":
+        if any(v == COND_FALSE for v in values):
+            return COND_FALSE
+        if all(v == COND_TRUE for v in values):
+            return COND_TRUE
+        return COND_UNKNOWN
+    # OR
+    if any(v == COND_TRUE for v in values):
+        return COND_TRUE
+    if all(v == COND_FALSE for v in values):
+        return COND_FALSE
+    return COND_UNKNOWN
+
+
+def _negate_three_valued(val: str) -> str:
+    if val == COND_TRUE:
+        return COND_FALSE
+    if val == COND_FALSE:
+        return COND_TRUE
+    return COND_UNKNOWN
+
+
 def _match_cpe_criteria(
     cpe_match: Dict[str, Any],
     target_vendor: str,
     target_product: str,
     target_version: str,
     detected_os: Optional[str] = None,
-) -> Tuple[Optional[bool], str]:
-    """Evaluate one cpeMatch. None means 'not remotely verifiable', not 'not affected'.
+    authoritative_os: Optional[Tuple[str, str, Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate a single NVD cpeMatch entry without conflating condition_match with vulnerable.
 
-    NVD AND-nodes routinely pair the product CPE with an OS/platform CPE. A
-    banner-derived OS hint can decide those OS requirements; without one they
-    stay indeterminate instead of collapsing a matching product into a false
-    negative.
-
-    ``vulnerable=False`` entries are exclusions: they can only *remove* a
-    target from the affected set. An exclusion that does not match is never
-    counted as positive evidence that the CVE applies.
+    Returns a structured dict:
+      - condition_match: COND_TRUE | COND_FALSE | COND_UNKNOWN
+      - is_vulnerable_component: bool
+      - matched_cpe: str
+      - matching_evidence: str
+      - evidence_quality: str
+      - uncertainty_reason: str
     """
-    vulnerable = bool(cpe_match.get("vulnerable", True))
+    is_vulnerable = bool(cpe_match.get("vulnerable", True))
     criteria = str(cpe_match.get("criteria", ""))
-    parsed = _parse_cpe_23_uri(criteria)
-    if not parsed:
-        tag = _REASON_EXCLUSION_UNVERIFIED if not vulnerable else ""
-        return None, f"{tag} Invalid CPE 2.3 criteria".strip()
+    comp = _parse_cpe_23_components(criteria)
+    if comp is None:
+        return {
+            "condition_match": COND_UNKNOWN,
+            "is_vulnerable_component": is_vulnerable,
+            "matched_cpe": criteria,
+            "matching_evidence": "",
+            "evidence_quality": "MALFORMED_CPE",
+            "uncertainty_reason": f"Malformed CPE 2.3 criteria: {criteria}",
+        }
 
-    c_vendor, c_product, c_version = parsed
+    c_part = comp["part"]
+    c_vendor = _unescape_cpe_value(comp["vendor"])
+    c_product = _unescape_cpe_value(comp["product"])
+    c_version = _unescape_cpe_value(comp["version"])
 
-    # A banner-derived OS hint can decide OS (part='o') requirements directly.
-    os_result = _os_matches_cpe(detected_os, criteria)
-    if os_result is not None:
-        outcome = (not os_result) if not vulnerable else os_result
-        if not vulnerable:
-            tag = _REASON_EXCLUSION_APPLIES if os_result else _REASON_EXCLUSION_NOT_APPLICABLE
-        else:
-            tag = _REASON_POSITIVE if os_result else ""
-        label = "OS exclusion CPE" if not vulnerable else "OS requirement"
-        return outcome, (
-            f"{tag} {label} ({c_vendor}:{c_product}) "
-            f"{'matches' if os_result else 'does not match'} detected OS {detected_os}"
-        ).strip()
+    # OS / Hardware platform CPEs
+    if c_part in ("o", "h"):
+        if c_part == "o" and authoritative_os is not None:
+            auth_v, auth_p, auth_ver = authoritative_os
+            if c_vendor != auth_v.lower() or c_product != auth_p.lower():
+                return {
+                    "condition_match": COND_FALSE,
+                    "is_vulnerable_component": is_vulnerable,
+                    "matched_cpe": criteria,
+                    "matching_evidence": f"Authoritative OS {auth_v}:{auth_p}",
+                    "evidence_quality": "AUTHORITATIVE_OS",
+                    "uncertainty_reason": f"Authoritative OS {auth_v}:{auth_p} does not match {c_vendor}:{c_product}",
+                }
+            if c_version == "*":
+                ver_ok = COND_TRUE
+            elif c_version == "-":
+                ver_ok = COND_FALSE if auth_ver else COND_TRUE
+            elif auth_ver is None:
+                ver_ok = COND_UNKNOWN
+            else:
+                delta = compare_versions(auth_ver, c_version)
+                ver_ok = COND_UNKNOWN if delta is None else (COND_TRUE if delta == 0 else COND_FALSE)
+            return {
+                "condition_match": ver_ok,
+                "is_vulnerable_component": is_vulnerable,
+                "matched_cpe": criteria,
+                "matching_evidence": f"Authoritative OS {auth_v}:{auth_p} {auth_ver or ''}".strip(),
+                "evidence_quality": "AUTHORITATIVE_OS",
+                "uncertainty_reason": "" if ver_ok != COND_UNKNOWN else "OS version could not be verified",
+            }
 
+        hint_note = f"Banner OS hint: {detected_os}" if detected_os else "No authoritative OS inventory"
+        return {
+            "condition_match": COND_UNKNOWN,
+            "is_vulnerable_component": is_vulnerable,
+            "matched_cpe": criteria,
+            "matching_evidence": hint_note,
+            "evidence_quality": "BANNER_OS_HINT" if detected_os else "UNVERIFIED",
+            "uncertainty_reason": (
+                f"Platform/OS CPE ({c_vendor}:{c_product}:{c_version}) cannot be definitively "
+                f"verified from remote service banners ({hint_note})."
+            ),
+        }
+
+    # Application CPEs: check vendor & product
     vendor_aliases = {target_vendor.lower()}
     if target_vendor.lower() == "f5" and target_product.lower() == "nginx":
         vendor_aliases.add("nginx")
@@ -1864,28 +2154,44 @@ def _match_cpe_criteria(
         vendor_aliases.add("f5")
 
     if c_vendor not in vendor_aliases or c_product != target_product.lower():
-        if not vulnerable:
-            return None, (
-                f"{_REASON_EXCLUSION_UNVERIFIED} Exclusion CPE ({c_vendor}:{c_product}) "
-                "cannot be verified remotely"
-            )
-        return None, f"Non-target platform CPE ({c_vendor}:{c_product}) — not remotely verifiable"
+        return {
+            "condition_match": COND_UNKNOWN,
+            "is_vulnerable_component": is_vulnerable,
+            "matched_cpe": criteria,
+            "matching_evidence": "",
+            "evidence_quality": "NON_TARGET_PRODUCT",
+            "uncertainty_reason": f"Non-target product CPE ({c_vendor}:{c_product}) cannot be verified from this port",
+        }
 
+    # Version & range evaluation
     has_bounds = any(
         k in cpe_match
         for k in ("versionStartIncluding", "versionStartExcluding", "versionEndIncluding", "versionEndExcluding")
     )
 
+    version_match = COND_UNKNOWN
+    reason = ""
     if not has_bounds:
-        if c_version in ("*", "-"):
-            matched, reason = True, f"All versions of {c_vendor}:{c_product} marked affected"
-        elif compare_versions(target_version, c_version) == 0:
-            matched, reason = True, f"Exact version match ({target_version} == {c_version})"
+        if c_version == "*":
+            version_match = COND_TRUE
+            reason = f"All versions (*) of {c_vendor}:{c_product} matched"
+        elif c_version == "-":
+            version_match = COND_FALSE
+            reason = f"CPE version '-' (N/A) does not match installed version {target_version}"
         else:
-            matched, reason = False, f"Version {target_version} != {c_version}"
+            delta = compare_versions(target_version, c_version)
+            if delta is None:
+                version_match = COND_UNKNOWN
+                reason = f"Ambiguous/unsupported version comparison ({target_version} vs {c_version})"
+            elif delta == 0:
+                version_match = COND_TRUE
+                reason = f"Exact version match ({target_version} == {c_version})"
+            else:
+                version_match = COND_FALSE
+                reason = f"Version {target_version} != {c_version}"
     else:
         cond_parts: List[str] = []
-        matched, reason = True, "unbounded"
+        version_match = COND_TRUE
         for key, fails_operator, label in (
             ("versionStartIncluding", "<", ">="),
             ("versionStartExcluding", "<=", ">"),
@@ -1894,28 +2200,49 @@ def _match_cpe_criteria(
         ):
             if key not in cpe_match:
                 continue
-            bound = cpe_match[key]
+            bound = str(cpe_match[key])
             cond_parts.append(f"{label}{bound}")
             delta = compare_versions(target_version, bound)
+            if delta is None:
+                version_match = COND_UNKNOWN
+                reason = f"Ambiguous/unsupported version comparison against bound {label}{bound} ({target_version})"
+                break
             if (
                 (fails_operator == "<" and delta < 0)
                 or (fails_operator == "<=" and delta <= 0)
                 or (fails_operator == ">" and delta > 0)
                 or (fails_operator == ">=" and delta >= 0)
             ):
-                matched = False
+                version_match = COND_FALSE
                 reason = f"{target_version} fails {label}{bound}"
                 break
-        else:
-            reason = f"Version {target_version} within affected range ({' '.join(cond_parts)})"
+        if version_match == COND_TRUE:
+            reason = f"Version {target_version} within range ({' '.join(cond_parts)})"
 
-    if not vulnerable:
-        # Exclusion matched => target explicitly excluded (not vulnerable).
-        # Exclusion not matched => target is not excluded, but that alone is
-        # not evidence of vulnerability.
-        tag = _REASON_EXCLUSION_APPLIES if matched else _REASON_EXCLUSION_NOT_APPLICABLE
-        return (not matched), f"{tag} Exclusion CPE ({c_vendor}:{c_product}): {reason}"
-    return matched, (f"{_REASON_POSITIVE} " if matched else "") + reason
+    # Check additional CPE 2.3 components (update, edition, language, sw_edition, target_sw, target_hw, other)
+    extra_keys = ("update", "edition", "language", "sw_edition", "target_sw", "target_hw", "other")
+    constrained_extras = [f"{k}={comp[k]}" for k in extra_keys if comp[k] != "*"]
+    if constrained_extras and version_match == COND_TRUE:
+        return {
+            "condition_match": COND_UNKNOWN,
+            "is_vulnerable_component": is_vulnerable,
+            "matched_cpe": criteria,
+            "matching_evidence": reason,
+            "evidence_quality": "PARTIAL_CPE_ATTRIBUTES",
+            "uncertainty_reason": (
+                f"{reason}, but additional CPE attributes ({', '.join(constrained_extras)}) "
+                "cannot be verified remotely"
+            ),
+        }
+
+    return {
+        "condition_match": version_match,
+        "is_vulnerable_component": is_vulnerable,
+        "matched_cpe": criteria,
+        "matching_evidence": reason if version_match == COND_TRUE else "",
+        "evidence_quality": "EXACT_PRODUCT_VERSION" if version_match != COND_UNKNOWN else "UNSUPPORTED_VERSION",
+        "uncertainty_reason": "" if version_match == COND_TRUE else reason,
+    }
 
 
 def _evaluate_config_node(
@@ -1924,68 +2251,82 @@ def _evaluate_config_node(
     target_product: str,
     target_version: str,
     detected_os: Optional[str] = None,
-) -> Tuple[Optional[bool], List[str]]:
-    """
-    Evaluate an NVD configuration node (supports AND, OR, negate, nested nodes).
-    Returns (True/False/None if indeterminate, list of condition descriptions).
-    An OS hint from the service banner is propagated to every cpeMatch.
-    """
-    op = node.get("operator", "OR").upper()
+    authoritative_os: Optional[Tuple[str, str, Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate an NVD configuration node using three-valued logic (TRUE, FALSE, UNKNOWN)."""
+    op = str(node.get("operator", "OR")).upper()
     negate = bool(node.get("negate", False))
-    results: List[Optional[bool]] = []
-    reasons: List[str] = []
-    exclusion_applies = False
+
+    child_outcomes: List[str] = []
+    expr_parts: List[str] = []
+    matching_vuln_cpes: List[str] = []
+    env_cpes: List[str] = []
+    satisfied: List[str] = []
+    unresolved: List[str] = []
+    has_vulnerable_match = False
 
     for cm in node.get("cpeMatch", []):
-        matched, reason = _match_cpe_criteria(
-            cm, target_vendor, target_product, target_version, detected_os
+        res = _match_cpe_criteria(
+            cm,
+            target_vendor,
+            target_product,
+            target_version,
+            detected_os=detected_os,
+            authoritative_os=authoritative_os,
         )
-        # vulnerable=False CPEs remove targets. One matching exclusion is
-        # enough to make this node non-applicable, even in an OR node.
-        if not bool(cm.get("vulnerable", True)) and matched is False:
-            exclusion_applies = True
-        results.append(matched)
-        if matched is not False:
-            reasons.append(reason)
+        cm_val = res["condition_match"]
+        child_outcomes.append(cm_val)
+        role = "vuln" if res["is_vulnerable_component"] else "env"
+        expr_parts.append(f"{res['matched_cpe']}[{role}:{cm_val}]")
+
+        if not res["is_vulnerable_component"]:
+            env_cpes.append(res["matched_cpe"])
+
+        if cm_val == COND_TRUE:
+            satisfied.append(f"{res['matched_cpe']} ({res['matching_evidence'] or 'matched'})")
+            if res["is_vulnerable_component"]:
+                has_vulnerable_match = True
+                matching_vuln_cpes.append(res["matched_cpe"])
+        elif cm_val == COND_UNKNOWN:
+            unresolved.append(res["uncertainty_reason"] or res["matched_cpe"])
 
     for child in node.get("nodes", []):
-        c_res, c_reasons = _evaluate_config_node(
-            child, target_vendor, target_product, target_version, detected_os
+        c_res = _evaluate_config_node(
+            child,
+            target_vendor,
+            target_product,
+            target_version,
+            detected_os=detected_os,
+            authoritative_os=authoritative_os,
         )
-        results.append(c_res)
-        reasons.extend(c_reasons)
+        child_outcomes.append(c_res["condition_match"])
+        expr_parts.append(c_res["expression"])
+        matching_vuln_cpes.extend(c_res["matching_vulnerable_cpes"])
+        env_cpes.extend(c_res["environmental_cpes"])
+        satisfied.extend(c_res["conditions_satisfied"])
+        unresolved.extend(c_res["conditions_unresolved"])
+        if c_res["condition_match"] == COND_TRUE and c_res["has_vulnerable_match"]:
+            has_vulnerable_match = True
 
-    if not results:
-        return None, reasons
+    combined = _combine_three_valued(op, child_outcomes)
+    expr = f"{op}({', '.join(expr_parts)})" if expr_parts else f"{op}()"
+    if negate:
+        combined = _negate_three_valued(combined)
+        expr = f"NOT({expr})"
 
-    if op == "AND":
-        # OS requirements are decidable only when a banner supplied an OS hint;
-        # otherwise they remain indeterminate instead of failing the node.
-        if all(r is True for r in results):
-            out: Optional[bool] = True
-        elif any(r is False for r in results):
-            # A confirmed OS mismatch or out-of-range version makes the node false.
-            out = False
-        else:
-            out = None
-    else:  # OR
-        if any(r is True for r in results):
-            out = True
-        elif all(r is False for r in results):
-            out = False
-        else:
-            out = None
+    if combined != COND_TRUE:
+        has_vulnerable_match = False
+        matching_vuln_cpes = []
 
-    if exclusion_applies and not negate:
-        out = False
-        reasons.append(f"{_REASON_EXCLUSION_APPLIES} Target matches an excluded (non-vulnerable) CPE")
-    elif negate and out is not None:
-        out = not out
-        if out is True:
-            # A satisfied negated node is itself positive applicability evidence.
-            reasons.append(f"{_REASON_POSITIVE} Negated node condition satisfied")
-
-    return out, reasons
+    return {
+        "condition_match": combined,
+        "has_vulnerable_match": has_vulnerable_match,
+        "matching_vulnerable_cpes": matching_vuln_cpes,
+        "environmental_cpes": env_cpes,
+        "conditions_satisfied": satisfied,
+        "conditions_unresolved": unresolved,
+        "expression": expr,
+    }
 
 
 def evaluate_cve_applicability(
@@ -1997,16 +2338,9 @@ def evaluate_cve_applicability(
     query_method: str,
     banner_evidence: str = "",
     detected_os: Optional[str] = None,
+    authoritative_os: Optional[Tuple[str, str, Optional[str]]] = None,
 ) -> Dict[str, Any]:
-    """
-    Assess a single NVD CVE object against observed product/version evidence.
-
-    ``detected_os`` is an optional banner-derived OS hint. It can verify (or
-    explicitly rule out) OS requirements in NVD cpeMatch nodes, but it never
-    proves patch/backport state: a successful match is therefore reported as
-    ``POTENTIALLY AFFECTED``, never ``CONFIRMED VULNERABLE``.
-    Keyword-only matches are never promoted without CPE verification.
-    """
+    """Assess a single NVD CVE object against observed product/version evidence."""
     cve = cve_item.get("cve", {})
     cve_id = cve.get("id", "N/A")
     desc = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "No description.")
@@ -2035,72 +2369,79 @@ def evaluate_cve_applicability(
     cpe_used = build_cpe_23(vendor, cpe_product, version) if (vendor and cpe_product) else None
 
     status = VULN_NEEDS_VERIFICATION
-    matched_conditions: List[str] = []
+    matching_vuln_cpes: List[str] = []
+    environmental_cpes: List[str] = []
+    conditions_satisfied: List[str] = []
+    conditions_unresolved: List[str] = []
+    expr_list: List[str] = []
     uncertainty_reason = ""
 
     if vendor and cpe_product and version and configurations:
-        cfg_outcomes: List[Optional[bool]] = []
-        for cfg in configurations:
-            op = cfg.get("operator", "OR").upper()
-            node_outcomes: List[Optional[bool]] = []
-            for node in cfg.get("nodes", []):
-                n_res, n_reasons = _evaluate_config_node(
-                    node, vendor, cpe_product, version, detected_os
-                )
-                node_outcomes.append(n_res)
-                matched_conditions.extend(n_reasons)
-            if node_outcomes:
-                # Three-valued combination: an uncheckable OS must not collapse a
-                # matching product into NOT MATCHED.
-                if op == "AND":
-                    if any(x is False for x in node_outcomes):
-                        cfg_outcomes.append(False)
-                    elif all(x is True for x in node_outcomes):
-                        cfg_outcomes.append(True)
-                    else:
-                        cfg_outcomes.append(None)
-                else:
-                    if any(x is True for x in node_outcomes):
-                        cfg_outcomes.append(True)
-                    elif all(x is False for x in node_outcomes):
-                        cfg_outcomes.append(False)
-                    else:
-                        cfg_outcomes.append(None)
+        cfg_outcomes: List[str] = []
+        cfg_vuln_hits: List[bool] = []
 
-        # Exclusion CPEs must not be mistaken for positive applicability evidence.
-        has_positive_evidence = any(r.startswith(_REASON_POSITIVE) for r in matched_conditions)
-        has_unverifiable_exclusion = any(
-            r.startswith(_REASON_EXCLUSION_UNVERIFIED) for r in matched_conditions
+        for cfg in configurations:
+            op = str(cfg.get("operator", "OR")).upper()
+            negate = bool(cfg.get("negate", False))
+            node_results = [
+                _evaluate_config_node(
+                    node,
+                    vendor,
+                    cpe_product,
+                    version,
+                    detected_os=detected_os,
+                    authoritative_os=authoritative_os,
+                )
+                for node in cfg.get("nodes", [])
+            ]
+            node_vals = [nr["condition_match"] for nr in node_results]
+            cfg_val = _combine_three_valued(op, node_vals)
+            cfg_expr = f"{op}({', '.join(nr['expression'] for nr in node_results)})"
+            if negate:
+                cfg_val = _negate_three_valued(cfg_val)
+                cfg_expr = f"NOT({cfg_expr})"
+
+            cfg_has_vuln = cfg_val == COND_TRUE and any(
+                nr["condition_match"] == COND_TRUE and nr["has_vulnerable_match"] for nr in node_results
+            )
+            cfg_outcomes.append(cfg_val)
+            cfg_vuln_hits.append(cfg_has_vuln)
+            expr_list.append(cfg_expr)
+
+            for nr in node_results:
+                matching_vuln_cpes.extend(nr["matching_vulnerable_cpes"])
+                environmental_cpes.extend(nr["environmental_cpes"])
+                conditions_satisfied.extend(nr["conditions_satisfied"])
+                conditions_unresolved.extend(nr["conditions_unresolved"])
+
+        overall = _combine_three_valued("OR", cfg_outcomes)
+        any_vuln_satisfied = any(
+            val == COND_TRUE and has_v for val, has_v in zip(cfg_outcomes, cfg_vuln_hits)
         )
 
-        if any(x is True for x in cfg_outcomes):
-            if not has_positive_evidence:
-                # Only exclusion CPEs "matched" (i.e. did not exclude the target).
-                status = VULN_NOT_MATCHED
-                uncertainty_reason = (
-                    "No affected product/OS CPE matched; only exclusion CPEs were evaluated, "
-                    "so NVD applicability does not mark the target as vulnerable."
-                )
-            elif has_unverifiable_exclusion:
-                # A confirmed product match is not enough while an exclusion
-                # (e.g. a vendor-fixed build) cannot be checked remotely.
-                status = VULN_NEEDS_VERIFICATION
-                uncertainty_reason = (
-                    "Product version matches an affected CPE, but an exclusion CPE could not "
-                    "be verified remotely; manual verification is required."
-                )
-            else:
+        if overall == COND_TRUE:
+            if any_vuln_satisfied:
                 status = VULN_POTENTIAL
                 uncertainty_reason = (
-                    "Remote banner and OS hint match the NVD affected version/OS range, but "
-                    "OS vendor backport patches and build configuration cannot be verified remotely."
+                    "Available evidence supports an applicable affected-product configuration, "
+                    "but OS/vendor patch backports and build state cannot be verified remotely."
                 )
-        elif cfg_outcomes and all(x is False for x in cfg_outcomes):
+            else:
+                status = VULN_NOT_MATCHED
+                uncertainty_reason = (
+                    "Configuration was satisfied solely by non-vulnerable environmental CPEs "
+                    "without any matching vulnerable:true product evidence."
+                )
+        elif overall == COND_FALSE:
             status = VULN_NOT_MATCHED
             uncertainty_reason = "Observed product/version does not match NVD CPE applicability conditions."
         else:
             status = VULN_NEEDS_VERIFICATION
-            uncertainty_reason = "NVD applicability configuration could not be conclusively evaluated."
+            uncertainty_reason = (
+                "; ".join(dict.fromkeys(conditions_unresolved))
+                if conditions_unresolved
+                else "One or more required applicability conditions are unknown or unsupported."
+            )
     elif query_method == "keyword":
         status = VULN_NEEDS_VERIFICATION
         uncertainty_reason = (
@@ -2110,13 +2451,25 @@ def evaluate_cve_applicability(
         status = VULN_NEEDS_VERIFICATION
         uncertainty_reason = "Missing NVD applicability configurations or exact CPE product mapping."
 
+    unique_vuln_cpes = list(dict.fromkeys(matching_vuln_cpes))
+    unique_env_cpes = list(dict.fromkeys(environmental_cpes))
+    unique_satisfied = list(dict.fromkeys(conditions_satisfied))
+    unique_unresolved = list(dict.fromkeys(conditions_unresolved))
+    logical_expr = " OR ".join(expr_list) if expr_list else "NONE"
+
     return {
         "id": cve_id,
         "product": product_name,
         "detected_version": version,
         "cpe_used": cpe_used,
-        "affected_condition": "; ".join(matched_conditions) if matched_conditions else "Unverified / None matched",
+        "matching_vulnerable_cpe": unique_vuln_cpes,
+        "environmental_cpe_requirements": unique_env_cpes,
+        "logical_applicability_expression": logical_expr,
+        "conditions_satisfied": unique_satisfied,
+        "conditions_unresolved": unique_unresolved,
+        "affected_condition": "; ".join(unique_satisfied) if unique_satisfied else "Unverified / None matched",
         "matching_evidence": banner_evidence[:160],
+        "evidence_source": f"Service banner: {banner_evidence[:120]}" if banner_evidence else "CPE/NVD lookup",
         "applicability_checked": bool(vendor and cpe_product and configurations),
         "cvss_score": score if score is not None else "N/A",
         "severity": severity,
@@ -2164,13 +2517,15 @@ class CVECache:
                 return None
             raw_data, ts, complete, total_results = row
             age = time.time() - ts
-            if not complete:
+            if complete != 1:
                 return None
             if age > self.ttl_seconds:
                 return None
             parsed = json.loads(raw_data)
             if not isinstance(parsed, list):
                 raise ValueError("Corrupted cache payload type")
+            if not isinstance(total_results, int) or total_results < 0 or len(parsed) != total_results:
+                raise ValueError("Corrupted cache record count mismatch")
             return {
                 "items": parsed,
                 "cached_at_utc": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -2188,7 +2543,7 @@ class CVECache:
             return None
 
     def set(self, cache_key: str, items: List[Dict[str, Any]], complete: bool, total_results: int) -> None:
-        if not complete or self.ttl_seconds <= 0:
+        if not complete or self.ttl_seconds <= 0 or len(items) != total_results:
             return
         try:
             with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -2216,6 +2571,27 @@ def _nvd_rate_wait(api_key: Optional[str] = None) -> None:
         time.sleep(max(0.1, wait_secs))
 
 
+def _validate_nvd_page_payload(payload: Any, expected_start_index: int) -> Tuple[Optional[int], Optional[List[Dict[str, Any]]], Optional[str]]:
+    if not isinstance(payload, dict):
+        return None, None, "Invalid NVD JSON structure: top-level object must be a JSON object"
+
+    total_raw = payload.get("totalResults")
+    rpp_raw = payload.get("resultsPerPage")
+    start_raw = payload.get("startIndex")
+    vulns_raw = payload.get("vulnerabilities")
+
+    if isinstance(total_raw, bool) or not isinstance(total_raw, int) or total_raw < 0:
+        return None, None, f"Invalid NVD JSON field totalResults: {total_raw!r}"
+    if isinstance(rpp_raw, bool) or not isinstance(rpp_raw, int) or rpp_raw < 0:
+        return None, None, f"Invalid NVD JSON field resultsPerPage: {rpp_raw!r}"
+    if isinstance(start_raw, bool) or not isinstance(start_raw, int) or start_raw != expected_start_index:
+        return None, None, f"NVD pagination mismatch: expected startIndex={expected_start_index}, got {start_raw!r}"
+    if not isinstance(vulns_raw, list):
+        return None, None, "Invalid NVD JSON field vulnerabilities: must be a list"
+
+    return total_raw, vulns_raw, None
+
+
 def query_nvd_cves(
     params: Dict[str, Any],
     cache: CVECache,
@@ -2225,10 +2601,12 @@ def query_nvd_cves(
     results_per_page: int = 100,
 ) -> Dict[str, Any]:
     """
-    Query NIST NVD CVE API v2.0 with pagination, exponential backoff, and explicit error tracking.
-    Never caches API failures or incomplete pagination as clean results.
+    Query NIST NVD CVE API v2.0 with strict pagination validation, controlled backoff,
+    and explicit error tracking. Never caches API failures or incomplete pagination.
     """
-    cached = cache.get(cache_key)
+    param_sig = json.dumps(params, sort_keys=True, separators=(",", ":"))
+    effective_cache_key = f"{cache_key}|rpp={results_per_page}|p={param_sig}"
+    cached = cache.get(effective_cache_key)
     if cached is not None:
         return {
             "status": "OK",
@@ -2236,6 +2614,8 @@ def query_nvd_cves(
             "cache_age_seconds": cached["age_seconds"],
             "vulnerabilities": cached["items"],
             "total_results": cached["total_results"],
+            "expected_results": cached["total_results"],
+            "received_results": len(cached["items"]),
             "complete": True,
             "error": None,
         }
@@ -2245,8 +2625,9 @@ def query_nvd_cves(
         headers["apiKey"] = api_key
 
     all_vulns: List[Dict[str, Any]] = []
+    seen_cve_ids: Set[str] = set()
     start_index = 0
-    total_results = 0
+    expected_total: Optional[int] = None
     complete = False
 
     for page in range(max_pages):
@@ -2262,10 +2643,12 @@ def query_nvd_cves(
                 resp = requests.get(NVD_API, params=req_params, headers=headers, timeout=20)
                 if resp.status_code == 403:
                     return {
-                        "status": VULN_LOOKUP_FAILED,
+                        "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
                         "from_cache": False,
                         "vulnerabilities": all_vulns,
-                        "total_results": total_results,
+                        "total_results": expected_total or 0,
+                        "expected_results": expected_total or 0,
+                        "received_results": len(all_vulns),
                         "complete": False,
                         "error": "NVD API returned HTTP 403 Forbidden (check API key or access policy).",
                     }
@@ -2279,6 +2662,17 @@ def query_nvd_cves(
                     last_err = f"NVD API server error HTTP {resp.status_code}"
                     time.sleep(backoff)
                     continue
+                if 400 <= resp.status_code < 500:
+                    return {
+                        "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
+                        "from_cache": False,
+                        "vulnerabilities": all_vulns,
+                        "total_results": expected_total or 0,
+                        "expected_results": expected_total or 0,
+                        "received_results": len(all_vulns),
+                        "complete": False,
+                        "error": f"NVD API permanent client error HTTP {resp.status_code}",
+                    }
                 resp.raise_for_status()
                 last_err = None
                 break
@@ -2290,10 +2684,12 @@ def query_nvd_cves(
                 time.sleep(2.0 ** (attempt + 1))
             except requests.exceptions.RequestException as exc:
                 return {
-                    "status": VULN_LOOKUP_FAILED,
+                    "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
                     "from_cache": False,
                     "vulnerabilities": all_vulns,
-                    "total_results": total_results,
+                    "total_results": expected_total or 0,
+                    "expected_results": expected_total or 0,
+                    "received_results": len(all_vulns),
                     "complete": False,
                     "error": f"NVD API request failed: {exc}",
                 }
@@ -2303,7 +2699,9 @@ def query_nvd_cves(
                 "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
                 "from_cache": False,
                 "vulnerabilities": all_vulns,
-                "total_results": total_results,
+                "total_results": expected_total or 0,
+                "expected_results": expected_total or 0,
+                "received_results": len(all_vulns),
                 "complete": False,
                 "error": last_err or "NVD API request failed after retries",
             }
@@ -2315,28 +2713,106 @@ def query_nvd_cves(
                 "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
                 "from_cache": False,
                 "vulnerabilities": all_vulns,
-                "total_results": total_results,
+                "total_results": expected_total or 0,
+                "expected_results": expected_total or 0,
+                "received_results": len(all_vulns),
                 "complete": False,
                 "error": f"Invalid JSON from NVD API: {exc}",
             }
 
-        total_results = int(payload.get("totalResults", 0))
-        batch = payload.get("vulnerabilities", [])
-        all_vulns.extend(batch)
-        start_index += len(batch)
+        page_total, batch, val_err = _validate_nvd_page_payload(payload, start_index)
+        if val_err is not None or page_total is None or batch is None:
+            return {
+                "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
+                "from_cache": False,
+                "vulnerabilities": all_vulns,
+                "total_results": expected_total or 0,
+                "expected_results": expected_total or 0,
+                "received_results": len(all_vulns),
+                "complete": False,
+                "error": val_err or "Invalid NVD payload",
+            }
 
-        if start_index >= total_results or not batch:
+        if expected_total is None:
+            expected_total = page_total
+        elif page_total != expected_total:
+            return {
+                "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
+                "from_cache": False,
+                "vulnerabilities": all_vulns,
+                "total_results": page_total,
+                "expected_results": expected_total,
+                "received_results": len(all_vulns),
+                "complete": False,
+                "error": f"Inconsistent NVD totalResults during pagination (expected {expected_total}, got {page_total}).",
+            }
+
+        # Legitimate empty response
+        if expected_total == 0 and len(batch) == 0 and page == 0:
             complete = True
             break
 
-    if complete:
-        cache.set(cache_key, all_vulns, complete=True, total_results=total_results)
+        # Unexpected empty batch when records remain
+        if len(batch) == 0:
+            return {
+                "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
+                "from_cache": False,
+                "vulnerabilities": all_vulns,
+                "total_results": expected_total,
+                "expected_results": expected_total,
+                "received_results": len(all_vulns),
+                "complete": False,
+                "error": f"Unexpected empty NVD batch at startIndex={start_index} ({len(all_vulns)} of {expected_total} received).",
+            }
+
+        # Detect duplicate/repeated page responses
+        new_in_batch = 0
+        for item in batch:
+            cid = item.get("cve", {}).get("id") if isinstance(item, dict) else None
+            if cid:
+                if cid in seen_cve_ids:
+                    return {
+                        "status": VULN_PARTIAL if all_vulns else VULN_LOOKUP_FAILED,
+                        "from_cache": False,
+                        "vulnerabilities": all_vulns,
+                        "total_results": expected_total,
+                        "expected_results": expected_total,
+                        "received_results": len(all_vulns),
+                        "complete": False,
+                        "error": f"Duplicate/repeated CVE record '{cid}' during NVD pagination at startIndex={start_index}.",
+                    }
+                seen_cve_ids.add(cid)
+            new_in_batch += 1
+
+        all_vulns.extend(batch)
+        start_index += len(batch)
+
+        if len(all_vulns) == expected_total and start_index == expected_total:
+            complete = True
+            break
+        if len(all_vulns) > expected_total:
+            return {
+                "status": VULN_PARTIAL,
+                "from_cache": False,
+                "vulnerabilities": all_vulns,
+                "total_results": expected_total,
+                "expected_results": expected_total,
+                "received_results": len(all_vulns),
+                "complete": False,
+                "error": f"NVD returned more records ({len(all_vulns)}) than totalResults ({expected_total}).",
+            }
+
+    final_total = expected_total or 0
+    if complete and len(all_vulns) == final_total:
+        cache.set(effective_cache_key, all_vulns, complete=True, total_results=final_total)
         return {
             "status": "OK",
             "from_cache": False,
             "cache_age_seconds": 0,
             "vulnerabilities": all_vulns,
-            "total_results": total_results,
+            "total_results": final_total,
+            "expected_results": final_total,
+            "received_results": len(all_vulns),
             "complete": True,
             "error": None,
         }
@@ -2345,9 +2821,11 @@ def query_nvd_cves(
         "status": VULN_PARTIAL,
         "from_cache": False,
         "vulnerabilities": all_vulns,
-        "total_results": total_results,
+        "total_results": final_total,
+        "expected_results": final_total,
+        "received_results": len(all_vulns),
         "complete": False,
-        "error": f"Pagination cap reached ({len(all_vulns)} of {total_results} NVD records evaluated).",
+        "error": f"Pagination cap reached ({len(all_vulns)} of {final_total} NVD records retrieved).",
     }
 
 
@@ -2820,78 +3298,33 @@ def run_self_test() -> bool:
           outcome["status"] == VULN_NEEDS_VERIFICATION)
 
     ubuntu_outcome = assess_and_node("Ubuntu")
-    check("AND node with matching OS upgrades to potential",
-          ubuntu_outcome["status"] == VULN_POTENTIAL)
-    check("matching OS recorded in applicability evidence",
-          "OS requirement" in ubuntu_outcome["affected_condition"])
+    check("AND node with banner-only OS hint stays NEEDS VERIFICATION",
+          ubuntu_outcome["status"] == VULN_NEEDS_VERIFICATION)
 
     windows_outcome = assess_and_node("Windows")
-    check("AND node with mismatched OS is not matched",
-          windows_outcome["status"] == VULN_NOT_MATCHED)
+    check("AND node with conflicting banner OS hint is not falsely NOT MATCHED",
+          windows_outcome["status"] == VULN_NEEDS_VERIFICATION)
 
-    # Exclusion CPEs (vulnerable=False) can only remove targets; they are never
-    # positive evidence of vulnerability by themselves.
-    ex_applies, ex_reason = _match_cpe_criteria(
+    env_match_res = _match_cpe_criteria(
         {"vulnerable": False, "criteria": "cpe:2.3:a:apache:http_server:2.4.54:*:*:*:*:*:*:*"},
         "apache", "http_server", "2.4.54",
     )
-    check("exclusion CPE matching target means not vulnerable",
-          ex_applies is False and ex_reason.startswith(_REASON_EXCLUSION_APPLIES))
+    check("vulnerable:false CPE matching target keeps condition_match=TRUE and is_vulnerable=False",
+          env_match_res["condition_match"] == COND_TRUE and env_match_res["is_vulnerable_component"] is False)
 
-    ex_other, ex_other_reason = _match_cpe_criteria(
-        {"vulnerable": False, "criteria": "cpe:2.3:a:apache:http_server:2.4.55:*:*:*:*:*:*:*"},
-        "apache", "http_server", "2.4.54",
-    )
-    check("non-matching exclusion is not positive evidence",
-          ex_other is True and ex_other_reason.startswith(_REASON_EXCLUSION_NOT_APPLICABLE))
-
-    exclusion_only_cve = {"cve": {
-        "id": "CVE-SELFTEST-EXCLUSION-ONLY",
+    env_only_cve = {"cve": {
+        "id": "CVE-SELFTEST-ENV-ONLY",
         "descriptions": [{"lang": "en", "value": "self test"}],
         "metrics": {},
         "configurations": [{"nodes": [{"operator": "OR", "cpeMatch": [
-            {"vulnerable": False, "criteria": "cpe:2.3:a:apache:http_server:2.4.55:*:*:*:*:*:*:*"},
-        ]}]}],
-    }}
-    excl_outcome = evaluate_cve_applicability(
-        exclusion_only_cve, "Apache httpd", "apache", "http_server", "2.4.54", "cpe"
-    )
-    check("exclusion-only node is not vulnerable",
-          excl_outcome["status"] == VULN_NOT_MATCHED)
-
-    mixed_exclusion_cve = {"cve": {
-        "id": "CVE-SELFTEST-EXCLUSION-MIXED",
-        "descriptions": [{"lang": "en", "value": "self test"}],
-        "metrics": {},
-        "configurations": [{"nodes": [{"operator": "OR", "cpeMatch": [
-            {"vulnerable": True, "criteria": "cpe:2.3:a:apache:http_server:2.4.54:*:*:*:*:*:*:*"},
             {"vulnerable": False, "criteria": "cpe:2.3:a:apache:http_server:2.4.54:*:*:*:*:*:*:*"},
         ]}]}],
     }}
-    mixed_outcome = evaluate_cve_applicability(
-        mixed_exclusion_cve, "Apache httpd", "apache", "http_server", "2.4.54", "cpe"
+    env_only_outcome = evaluate_cve_applicability(
+        env_only_cve, "Apache httpd", "apache", "http_server", "2.4.54", "cpe"
     )
-    check("matching exclusion overrides a product match",
-          mixed_outcome["status"] == VULN_NOT_MATCHED)
-
-    unverifiable_exclusion_cve = {"cve": {
-        "id": "CVE-SELFTEST-EXCLUSION-UNKNOWN-OS",
-        "descriptions": [{"lang": "en", "value": "self test"}],
-        "metrics": {},
-        "configurations": [
-            {"nodes": [{"operator": "OR", "cpeMatch": [
-                {"vulnerable": True, "criteria": "cpe:2.3:a:apache:http_server:2.4.54:*:*:*:*:*:*:*"},
-            ]}]},
-            {"nodes": [{"operator": "OR", "cpeMatch": [
-                {"vulnerable": False, "criteria": "cpe:2.3:o:canonical:ubuntu_linux:22.04:*:*:*:*:*:*:*"},
-            ]}]},
-        ],
-    }}
-    unverifiable_outcome = evaluate_cve_applicability(
-        unverifiable_exclusion_cve, "Apache httpd", "apache", "http_server", "2.4.54", "cpe"
-    )
-    check("unverifiable exclusion downgrades to needs verification",
-          unverifiable_outcome["status"] == VULN_NEEDS_VERIFICATION)
+    check("environmental-only satisfied configuration is not a vulnerability finding",
+          env_only_outcome["status"] == VULN_NOT_MATCHED)
 
     passed = True
     for name, result in checks:
