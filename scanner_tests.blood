@@ -1,0 +1,128 @@
+namespace slime_n_scanner.scanner_tests
+
+test "numeric version bounds and three valued applicability preserve uncertainty" {
+    let r = slime_n_scanner.cve_logic.VersionRange { start_including: "1.2.0", end_excluding: "2.0" }
+    assert slime_n_scanner.cve_logic.version_in_range("1.9.7", r)
+    assert !slime_n_scanner.cve_logic.version_in_range("2.0", r)
+    assert slime_n_scanner.cve_logic.tri_and(.True, .Unknown) == .Unknown
+    assert slime_n_scanner.cve_logic.tri_or(.False, .Unknown) == .Unknown
+}
+
+test "CPE 2.3 has eleven fields after its prefix and matches range product fields" {
+    let target = "cpe:2.3:a:acme:widget:1.4.2:*:*:*:*:*:*:*"
+    let criterion = "cpe:2.3:a:acme:widget:*:*:*:*:*:*:*:*"
+    assert slime_n_scanner.cve_logic.split_cpe23(target).len() == 11
+    let range = slime_n_scanner.cve_logic.VersionRange { start_including: "1.4.0", end_excluding: "1.5.0" }
+    assert slime_n_scanner.cve_logic.match_cpe_criteria(target, criterion, range, "") == .True
+    let distro = "cpe:2.3:a:acme:widget:1.4.2-ubuntu1:*:*:*:*:*:*:*"
+    assert slime_n_scanner.cve_logic.match_cpe_criteria(distro, criterion, range, "") == .Unknown
+    assert slime_n_scanner.cve_logic.severity_from_score(7.4) == "HIGH"
+}
+
+test "an unresolved vulnerable predicate never becomes not matched" {
+    let expr = slime_n_scanner.cve_logic.TriExpr.And([
+        slime_n_scanner.cve_logic.TriExpr.Cond(slime_n_scanner.cve_logic.Condition { label: "product", vulnerable: true, state: .Unknown }),
+        slime_n_scanner.cve_logic.TriExpr.Cond(slime_n_scanner.cve_logic.Condition { label: "platform", vulnerable: false, state: .True }),
+    ])
+    let result = slime_n_scanner.cve_logic.evaluate_expr(expr)
+    let (status, _) = slime_n_scanner.cve_logic.status_of_eval(result)
+    assert status == slime_n_scanner.model.VULN_NEEDS_VERIFICATION
+}
+
+test "NaN timeout and malformed port specifications are rejected" {
+    let bad_timeout = try { let _ = slime_n_scanner.config.parse_finite_f64("nan", "--timeout")?; false } catch {
+        slime_n_scanner.config.ConfigError { .. } => true
+    }
+    assert bad_timeout
+    let bad_ports = try { let _ = slime_n_scanner.config.parse_port_spec("80,,443")?; false } catch {
+        slime_n_scanner.config.ConfigError { .. } => true
+    }
+    assert bad_ports
+    let ports = slime_n_scanner.config.parse_port_spec("443,80,80") ?? []
+    assert ports.len() == 2
+    assert ports[0] == 80
+    assert ports[1] == 443
+}
+
+test "Redis error replies are not accepted as service fingerprints" {
+    let guess = slime_n_scanner.fingerprint.match_probe(.Redis, b"-ERR unknown command\r\n")
+    assert guess.product.is_empty()
+}
+
+test "Microsoft FTP banner does not turn the status code into a product version" {
+    let guess = slime_n_scanner.fingerprint.match_probe(.Ftp, b"220 Microsoft FTP Service\r\n")
+    assert guess.product == "IIS"
+    assert guess.version.is_empty()
+    assert !guess.cpe.is_empty()
+}
+
+test "HTML output escapes remote target and banner values" {
+    let report = slime_n_scanner.model.ScanReport { target: "<script>alert(1)</script>" }
+    report.results.push(slime_n_scanner.model.PortResult { port: 80, state: "OPEN", banner: "<img src=x onerror=alert(1)>" })
+    let html_report = slime_n_scanner.report.render_html(report)
+    assert !html_report.contains("<script>alert(1)</script>")
+    assert !html_report.contains("<img src=x onerror=alert(1)>")
+    assert html_report.contains("&lt;script&gt;")
+}
+
+test "ASN formatting omits missing values" {
+    assert slime_n_scanner.recon.format_asn("", "provider").is_empty()
+    assert slime_n_scanner.recon.format_asn("None", "provider").is_empty()
+    assert slime_n_scanner.recon.format_asn("64512", "Example Transit") == "AS64512 (Example Transit)"
+    assert slime_n_scanner.recon.format_asn("ASnot-a-number", "Example Transit").is_empty()
+}
+
+test "NVD query uses virtualMatchString and preserves CPE product fields" {
+    let target = "cpe:2.3:a:apache:http_server:2.4.58:*:*:*:*:*:*:*"
+    let virtual = slime_n_scanner.nvd.virtual_cpe(target)
+    assert virtual == "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"
+    let url = slime_n_scanner.nvd.nvd_url(virtual)
+    assert url.starts_with("https://services.nvd.nist.gov/rest/json/cves/2.0?")
+    assert url.contains("virtualMatchString=cpe%3A2.3%3Aa%3Aapache%3Ahttp_server")
+    assert url.ends_with("&resultsPerPage=2000")
+    assert !url.contains("/2.0https://")
+}
+
+test "NVD candidate applicability evaluates range bounds and never confirms remote banners" {
+    let body = r#"{"vulnerabilities":[{"cve":{"id":"CVE-2026-12345","descriptions":[{"lang":"en","value":"Example vulnerability"}],"metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":8.1,"baseSeverity":"HIGH"}}]},"configurations":[{"operator":"OR","nodes":[{"operator":"OR","cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*","versionStartIncluding":"2.4.0","versionEndExcluding":"2.5.0"}]}]}]}}]}"#
+    let affected = slime_n_scanner.nvd.summarize(body, "cpe:2.3:a:apache:http_server:2.4.58:*:*:*:*:*:*:*", "2.4.58", "LOW")
+    assert affected.cve_count == 1
+    assert affected.status == slime_n_scanner.model.VULN_POTENTIAL
+    assert affected.severity == "HIGH"
+    let safe = slime_n_scanner.nvd.summarize(body, "cpe:2.3:a:apache:http_server:2.5.0:*:*:*:*:*:*:*", "2.5.0", "LOW")
+    assert safe.cve_count == 0
+    assert safe.status == slime_n_scanner.model.VULN_NOT_MATCHED
+    let unknown_version = slime_n_scanner.nvd.summarize(body, "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*", "", "LOW")
+    assert unknown_version.cve_count == 1
+    assert unknown_version.status == slime_n_scanner.model.VULN_NEEDS_VERIFICATION
+}
+
+test "offline executable smoke checks pass" {
+    assert slime_n_scanner.main.run_self_test()
+}
+
+test "TLS ServerHello parser handles valid lengths and rejects truncated records" {
+    let data = std.bytes.Bytes.new()
+    data.push_byte(22)
+    data.push_byte(3)
+    data.push_byte(3)
+    data.push_byte(0)
+    data.push_byte(42)
+    data.push_byte(2)
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_byte(38)
+    data.push_byte(3)
+    data.push_byte(3)
+    for _ in 0..32 { data.push_byte(0) }
+    data.push_byte(0)
+    data.push_byte(19)
+    data.push_byte(1)
+    data.push_byte(0)
+    let parsed = slime_n_scanner.tls_inspect.parse_server_hello(data.view_of())
+    assert parsed.is_tls
+    assert parsed.version == "TLS 1.2"
+    assert parsed.cipher_suite == "TLS_AES_128_GCM_SHA256"
+    let short = slime_n_scanner.tls_inspect.parse_server_hello(data.view_of()[0..20])
+    assert !short.is_tls
+}

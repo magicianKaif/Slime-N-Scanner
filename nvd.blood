@@ -1,0 +1,370 @@
+/// Bounded NVD CVE API v2 lookup, virtual CPE matching, and best-effort complete-response cache.
+namespace slime_n_scanner.nvd
+
+pub struct Lookup {
+    pub ok: bool = false
+    pub error: str = ""
+    pub assessment: slime_n_scanner.model.CveAssessment = slime_n_scanner.model.CveAssessment {}
+}
+
+struct Page {
+    ok: bool = false
+    error: str = ""
+    body: str = ""
+    total: u64 = 0
+    count: u64 = 0
+}
+
+pub fn virtual_cpe(product_cpe: str) -> str {
+    let parts = slime_n_scanner.cve_logic.split_cpe23(product_cpe)
+    if parts.len() != 11 { return "" }
+    let out = "cpe:2.3:${parts[0]}:${parts[1]}:${parts[2]}:*"
+    for i in 4..11 { out.push(":${parts[i]}") }
+    out
+}
+
+pub fn nvd_url(cpe: str) -> str {
+    let base = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    let url = ""
+    std.url.push_with_query(mut url, base, "virtualMatchString", cpe)
+    let next = ""
+    std.url.push_with_query(mut next, url.clone(), "resultsPerPage", "2000")
+    url = next
+    url
+}
+
+fn page_url(cpe: str, offset: u64) -> str {
+    let url = nvd_url(cpe)
+    let next = ""
+    std.url.push_with_query(mut next, url, "startIndex", "${offset}")
+    next
+}
+
+fn safe_cache_name(cpe: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(cpe) {
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 45 || b == 95 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95)
+        }
+    }
+    out.to_str() ?? "cache"
+}
+
+fn cached_body(key: str, ttl: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if ttl == 0 { return "" }
+    let path = ".slime_n_scanner_cache/${safe_cache_name(key)}.json"
+    if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { return "" }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let nl = raw.find("\n") catch { NotFound => return "" }
+    let stamp = std.num.parse_i64(raw[0..nl]) catch { std.Malformed { .. } | std.Overflow { .. } => return "" }
+    let now = std.time.wall_ns() / 1000000000
+    if now < stamp || (now - stamp).to_u64() > ttl { return "" }
+    let body = raw[nl + 1..].clone()
+    let valid = try { let _ = std.json.Value.parse(body)?; true } catch { std.json.Bad { .. } => false }
+    if !valid { return "" }
+    body
+}
+
+fn save_cache(key: str, body: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let dir_ok = try { std.sys.Fs.make_dir_all(".slime_n_scanner_cache")?; true } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("CVE cache directory is unavailable; continuing without cache")
+            false
+        }
+    }
+    if !dir_ok { return }
+    let stamp = std.time.wall_ns() / 1000000000
+    let contents = "${stamp}\n${body}"
+    let _ = try { std.sys.write_text(".slime_n_scanner_cache/${safe_cache_name(key)}.json", contents)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("CVE cache write failed; keeping the successful NVD response in memory")
+    }
+}
+
+fn field_str(v: view std.json.Value, key: str) -> str {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => std.json.Value.as_str(x) ?? "",
+        .None => "",
+    }
+}
+
+fn field_num(v: view std.json.Value, key: str) -> f64 {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => std.json.Value.as_f64(x) ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+fn field_u64(v: view std.json.Value, key: str) -> u64 {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => std.json.Value.as_u64(x) ?? 0,
+        .None => 0,
+    }
+}
+
+fn page_counts(body: str) -> (u64, u64, bool) {
+    let root = std.json.Value.parse(body) ?? return (0, 0, false)
+    let total = std.json.Value.get_view(root, "totalResults") ?? return (0, 0, false)
+    if !std.json.Value.is_number(total) { return (0, 0, false) }
+    let items = std.json.Value.get_view(root, "vulnerabilities") ?? return (0, 0, false)
+    if !std.json.Value.is_array(items) { return (0, 0, false) }
+    let seen = std.Set.new<str>()
+    for i in 0..std.json.Value.len(items) {
+        let item = std.json.Value.at_view(items, i) ?? return (0, 0, false)
+        let cve = std.json.Value.get_view(item, "cve") ?? return (0, 0, false)
+        let id = field_str(cve, "id")
+        if !id.starts_with("CVE-") || !seen.insert(id) { return (0, 0, false) }
+    }
+    (field_u64(root, "totalResults"), std.json.Value.len(items), true)
+}
+
+fn pace_request(api_key: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let _ = std.sys.Fs.make_dir_all(".slime_n_scanner_cache") ?? ()
+    let path = ".slime_n_scanner_cache/.nvd_last_request"
+    let previous = if std.sys.Fs.exists(path) ?? false {
+        let raw = std.sys.Fs.read_text(path) ?? ""
+        std.num.parse_i64(raw.trim()) ?? 0
+    } else { 0 }
+    let now = std.time.wall_ns() / 1000000000
+    let interval: i64 = if api_key.is_empty() { 6 } else { 1 }
+    let wait = interval - (now - previous)
+    if previous > 0 && wait > 0 { let _ = std.tasks.sleep(std.time.millis(wait * 1000)) ?? () }
+    let stamp = std.time.wall_ns() / 1000000000
+    let _ = std.sys.write_text(path, "${stamp}") ?? ()
+}
+
+fn fetch_page(cpe: str, offset: u64, api_key: str, ttl: u64) -> Page needs { http.Call, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let out = Page {}
+    let cache_key = "${cpe}_${offset}"
+    out.body = cached_body(cache_key, ttl)
+    let fresh = out.body.is_empty()
+    if out.body.is_empty() {
+        // NVD anonymous quota is five requests per rolling 30 seconds; keyed quota is higher.
+        pace_request(api_key)
+        let req = http.ClientRequest.get(page_url(cpe, offset)).with_max_response_bytes(4194304)
+        let headed = try {
+            let base = req.with_header("User-Agent", "SLIME-N-SCANNER/2.0 (Authorized Security Assessment)")?
+            if api_key.is_empty() { base } else { base.with_header("apiKey", api_key)? }
+        } catch { e => { out.error = "Invalid NVD request header: ${e}"; return out } }
+        let response = try { http.Call.execute(headed)? } catch { e => { out.error = "NVD request failed: ${e}"; return out } }
+        if response.status != 200 {
+            let n = std.num.min(response.body.len(), 240)
+            let detail = std.text.from_utf8_lossy(response.body[0..n]).replace("\n", " ").replace("\r", " ")
+            let url = page_url(cpe, offset)
+            out.error = if detail.is_empty() { "NVD returned HTTP ${response.status} for ${url}" } else { "NVD returned HTTP ${response.status} for ${url}: ${detail}" }
+            return out
+        }
+        out.body = try { std.text.from_utf8(response.body)? } catch { std.Malformed { .. } => { out.error = "NVD returned non-UTF-8 data"; return out } }
+        let (_, _, valid) = page_counts(out.body)
+        if !valid { out.error = "NVD returned malformed or duplicate CVE records"; return out }
+    }
+    let (total, count, valid) = page_counts(out.body)
+    if !valid { out.error = "NVD response is incomplete or malformed"; return out }
+    if fresh && ttl > 0 { save_cache(cache_key, out.body) }
+    out.total = total
+    out.count = count
+    out.ok = true
+    out
+}
+
+fn first_metric(cve: view std.json.Value) -> (str, f64) {
+    let metrics = std.json.Value.get_view(cve, "metrics") ?? return ("", 0.0)
+    for key in ["cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"] {
+        let arr = std.json.Value.get_view(metrics, key) ?? continue
+        if !std.json.Value.is_array(arr) || std.json.Value.len(arr) == 0 { continue }
+        let entry = std.json.Value.at_view(arr, 0) ?? continue
+        let data = std.json.Value.get_view(entry, "cvssData") ?? continue
+        return (field_str(data, "baseSeverity"), field_num(data, "baseScore"))
+    }
+    ("", 0.0)
+}
+
+fn first_description(cve: view std.json.Value) -> str {
+    let descs = std.json.Value.get_view(cve, "descriptions") ?? return ""
+    if !std.json.Value.is_array(descs) { return "" }
+    let fallback = ""
+    for i in 0..std.json.Value.len(descs) {
+        let item = std.json.Value.at_view(descs, i) ?? continue
+        let text = field_str(item, "value")
+        if text.is_empty() { continue }
+        if field_str(item, "lang") == "en" { return text }
+        if fallback.is_empty() { fallback = text }
+    }
+    fallback
+}
+
+fn field_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => std.json.Value.as_bool(x) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn version_range(v: view std.json.Value) -> slime_n_scanner.cve_logic.VersionRange {
+    slime_n_scanner.cve_logic.VersionRange {
+        start_including: field_str(v, "versionStartIncluding"),
+        start_excluding: field_str(v, "versionStartExcluding"),
+        end_including: field_str(v, "versionEndIncluding"),
+        end_excluding: field_str(v, "versionEndExcluding"),
+    }
+}
+
+fn match_expr(target: str, item: view std.json.Value, invert: bool) -> slime_n_scanner.cve_logic.TriExpr {
+    let criteria = field_str(item, "criteria")
+    let vulnerable = field_bool(item, "vulnerable", true)
+    let base_state = slime_n_scanner.cve_logic.match_cpe_criteria(target, criteria, version_range(item), "")
+    let state = if invert { slime_n_scanner.cve_logic.tri_not(base_state) } else { base_state }
+    let label = if criteria.is_empty() { "missing CPE criterion" } else { criteria.clone() }
+    slime_n_scanner.cve_logic.TriExpr.Cond(slime_n_scanner.cve_logic.Condition {
+        label,
+        cpe: criteria,
+        vulnerable,
+        state,
+        note: if state == .Unknown { "version, OS, or CPE attribute requires verification" } else { "" },
+    })
+}
+
+fn array_exprs(arr: view std.json.Value, target: str, op: str, invert: bool) -> Vec<slime_n_scanner.cve_logic.TriExpr> {
+    let out: Vec<slime_n_scanner.cve_logic.TriExpr> = []
+    if std.json.Value.is_array(arr) {
+        for i in 0..std.json.Value.len(arr) {
+            let item = std.json.Value.at_view(arr, i) ?? continue
+            if op == "match" {
+                out.push(match_expr(target, item, invert))
+            } else {
+                out.push(node_expr_inner(target, item, invert))
+            }
+        }
+    }
+    out
+}
+
+fn node_expr_inner(target: str, node: view std.json.Value, outer_invert: bool) -> slime_n_scanner.cve_logic.TriExpr {
+    let items: Vec<slime_n_scanner.cve_logic.TriExpr> = []
+    let invert = outer_invert != field_bool(node, "negate", false)
+    if std.json.Value.get_view(node, "cpeMatch") is .Some(matches) {
+        for expr in move array_exprs(matches, target, "match", invert) { items.push(move expr) }
+    }
+    if std.json.Value.get_view(node, "nodes") is .Some(children) {
+        for expr in move array_exprs(children, target, "node", invert) { items.push(move expr) }
+    }
+    let op = std.text.ascii_upper_str(field_str(node, "operator"))
+    let is_and = (op == "AND") != invert
+    if is_and { slime_n_scanner.cve_logic.TriExpr.And(items) } else { slime_n_scanner.cve_logic.TriExpr.Or(items) }
+}
+
+fn evaluate_cve(cve: view std.json.Value, target: str) -> slime_n_scanner.cve_logic.EvalResult {
+    let configs = std.json.Value.get_view(cve, "configurations") ?? return slime_n_scanner.cve_logic.EvalResult {}
+    if !std.json.Value.is_array(configs) { return slime_n_scanner.cve_logic.EvalResult {} }
+    let expressions: Vec<slime_n_scanner.cve_logic.TriExpr> = []
+    for i in 0..std.json.Value.len(configs) {
+        let conf = std.json.Value.at_view(configs, i) ?? continue
+        if std.json.Value.get_view(conf, "nodes") is .Some(nodes) {
+            let sub = array_exprs(nodes, target, "node", false)
+            let op = std.text.ascii_upper_str(field_str(conf, "operator"))
+            expressions.push(if op == "AND" { slime_n_scanner.cve_logic.TriExpr.And(sub) } else { slime_n_scanner.cve_logic.TriExpr.Or(sub) })
+        }
+    }
+    if expressions.is_empty() { return slime_n_scanner.cve_logic.EvalResult {} }
+    slime_n_scanner.cve_logic.evaluate_expr(slime_n_scanner.cve_logic.TriExpr.Or(expressions))
+}
+
+pub fn summarize(body: str, cpe: str, version: str, severity_min: str) -> slime_n_scanner.model.CveAssessment {
+    let out = slime_n_scanner.model.CveAssessment {}
+    out.cpe = cpe.clone()
+    out.status = "NO MATCHING CVES RETURNED"
+    let target_parts = slime_n_scanner.cve_logic.split_cpe23(cpe)
+    if target_parts.len() != 11 || (!version.is_empty() && slime_n_scanner.cve_logic.compare_versions(target_parts[3], version) != .Equal) {
+        out.status = slime_n_scanner.model.VULN_NEEDS_VERIFICATION
+        out.uncertainty_reason = "detected service version and target CPE version disagree"
+        return out
+    }
+    let root = std.json.Value.parse(body) ?? return out
+    let items = std.json.Value.get_view(root, "vulnerabilities") ?? return out
+    if !std.json.Value.is_array(items) { return out }
+    let min_rank = slime_n_scanner.cve_logic.sev_rank(severity_min)
+    for i in 0..std.json.Value.len(items) {
+        let item = std.json.Value.at_view(items, i) ?? continue
+        let cve = std.json.Value.get_view(item, "cve") ?? continue
+        let id = field_str(cve, "id")
+        if id.is_empty() || !id.starts_with("CVE-") { continue }
+        let eval = evaluate_cve(cve, cpe)
+        let (candidate_status, reason) = slime_n_scanner.cve_logic.status_of_eval(eval)
+        if candidate_status == slime_n_scanner.model.VULN_NOT_MATCHED { continue }
+        let (declared, score) = first_metric(cve)
+        let severity = slime_n_scanner.cve_logic.normalize_severity(declared, score)
+        if slime_n_scanner.cve_logic.sev_rank(severity) < min_rank { continue }
+        out.matched_cves.push(id.clone())
+        if out.cve_id.is_empty() || score > out.cvss_score {
+            out.cve_id = id
+            out.severity = severity
+            out.cvss_score = score
+            out.description = first_description(cve)
+            out.status = if candidate_status == slime_n_scanner.model.VULN_CONFIRMED { slime_n_scanner.model.VULN_POTENTIAL } else { candidate_status }
+            out.uncertainty_reason = reason
+            out.logical_expression = "NVD configurations evaluated with nested three-valued CPE logic"
+            out.conditions_satisfied = eval.satisfied
+            out.conditions_unresolved = eval.unresolved
+        }
+    }
+    out.cve_count = out.matched_cves.len()
+    if out.cve_count == 0 {
+        out.status = slime_n_scanner.model.VULN_NOT_MATCHED
+        out.uncertainty_reason = "NVD returned no qualifying records; this does not prove the product is vulnerability-free"
+    }
+    out
+}
+
+/// Queries NVD with virtualMatchString (including range-based matches), caching only valid 2xx JSON.
+pub fn lookup(cpe: str, version: str, severity: str, api_key: str, ttl: u64) -> Lookup needs { http.Call, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let out = Lookup {}
+    let virtual = virtual_cpe(cpe)
+    if virtual.is_empty() { out.error = "product CPE is required"; return out }
+    let offset: u64 = 0
+    let expected_total: u64 = 0
+    let pages: u64 = 0
+    let aggregate = slime_n_scanner.model.CveAssessment { status: slime_n_scanner.model.VULN_NOT_MATCHED, cpe: cpe.clone() }
+    while pages < 5 {
+        let page = fetch_page(virtual, offset, api_key, ttl)
+        if !page.ok {
+            if pages == 0 { out.error = page.error; return out }
+            aggregate.status = slime_n_scanner.model.VULN_PARTIAL
+            aggregate.uncertainty_reason = page.error
+            break
+        }
+        if pages == 0 { expected_total = page.total }
+        else if page.total != expected_total {
+            aggregate.status = slime_n_scanner.model.VULN_PARTIAL
+            aggregate.uncertainty_reason = "NVD totalResults changed during pagination"
+            break
+        }
+        let batch = summarize(page.body, cpe, version, severity)
+        for id in batch.matched_cves {
+            if !aggregate.matched_cves.contains(id) { aggregate.matched_cves.push(id.clone()) }
+        }
+        aggregate.cve_count = aggregate.matched_cves.len()
+        if aggregate.cve_id.is_empty() || batch.cvss_score > aggregate.cvss_score {
+            aggregate.cve_id = batch.cve_id
+            aggregate.severity = batch.severity
+            aggregate.cvss_score = batch.cvss_score
+            aggregate.description = batch.description
+            aggregate.logical_expression = batch.logical_expression
+            aggregate.conditions_satisfied = batch.conditions_satisfied
+            aggregate.conditions_unresolved = batch.conditions_unresolved
+            aggregate.uncertainty_reason = batch.uncertainty_reason
+            aggregate.status = batch.status
+        }
+        offset += page.count
+        pages += 1
+        if offset >= expected_total { break }
+        if page.count == 0 { aggregate.status = slime_n_scanner.model.VULN_PARTIAL; aggregate.uncertainty_reason = "NVD returned an empty page before totalResults"; break }
+    }
+    if offset < expected_total && aggregate.status != slime_n_scanner.model.VULN_PARTIAL {
+        aggregate.status = slime_n_scanner.model.VULN_PARTIAL
+        aggregate.uncertainty_reason = "NVD pagination safety cap reached"
+    }
+    out.assessment = aggregate
+    out.ok = true
+    out
+}

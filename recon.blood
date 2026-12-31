@@ -1,0 +1,245 @@
+/// RDAP enrichment with null-safe ASN formatting and bounded HTTP requests.
+namespace slime_n_scanner.recon
+
+fn clean_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes {
+        if b >= 32 && b <= 126 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Never emits `ASNone`/`ASN/A`/`AS0` when RDAP omits an autonomous system number.
+pub fn format_asn(raw: str, description: str) -> str {
+    let num = clean_ascii(raw).trim()
+    if num.is_empty() || num == "None" || num == "N/A" || num == "null" || num == "-" || num == "0" {
+        return ""
+    }
+    let raw_num = if num.starts_with("AS") || num.starts_with("as") { num[2..].clone() } else { num }
+    if raw_num.is_empty() { return "" }
+    for byte in std.bytes.of_str(raw_num) {
+        if byte < 48 || byte > 57 { return "" }
+    }
+    let suffix = clean_ascii(description).trim()
+    if (num.starts_with("AS") || num.starts_with("as")) && !suffix.is_empty() {
+        "AS$raw_num ($suffix)"
+    } else if num.starts_with("AS") || num.starts_with("as") {
+        "AS$raw_num"
+    } else if !suffix.is_empty() {
+        "AS$num ($suffix)"
+    } else {
+        "AS$num"
+    }
+}
+
+fn json_str(v: view std.json.Value, key: str) -> str {
+    match std.json.Value.get_view(v, key) {
+        .Some(child) => match std.json.Value.as_str(child) {
+            .Some(s) => clean_ascii(s).trim().clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn json_num_str(v: view std.json.Value, key: str) -> str {
+    match std.json.Value.get_view(v, key) {
+        .Some(child) => {
+            if std.json.Value.is_number(child) {
+                "${child}"
+            } else {
+                ""
+            }
+        }
+        .None => "",
+    }
+}
+
+fn json_obj(v: view std.json.Value, key: str) -> bool {
+    match std.json.Value.get_view(v, key) {
+        .Some(child) => std.json.Value.is_object(child),
+        .None => false,
+    }
+}
+
+fn json_arr(v: view std.json.Value, key: str) -> bool {
+    match std.json.Value.get_view(v, key) {
+        .Some(child) => std.json.Value.is_array(child),
+        .None => false,
+    }
+}
+
+fn find_in_vcard(v: view std.json.Value, want: str) -> str {
+    if !std.json.Value.is_array(v) {
+        return ""
+    }
+    let n = std.json.Value.len(v)
+    let i = 0
+    while i < n {
+        match std.json.Value.at_view(v, i) {
+            .Some(row) => {
+                if std.json.Value.is_array(row) && std.json.Value.len(row) >= 3 {
+                    match std.json.Value.at_view(row, 0) {
+                        .Some(name) => match std.json.Value.as_str(name) {
+                            .Some(s) => {
+                                if std.text.ascii_lower_str(s) == want {
+                                    match std.json.Value.at_view(row, 3) {
+                                        .Some(entry) => match std.json.Value.as_str(entry) {
+                                            .Some(text) => return clean_ascii(text).trim().clone(),
+                                            .None => (),
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            }
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+        i += 1
+    }
+    ""
+}
+
+fn from_entities(v: view std.json.Value, key: str) -> str {
+    if !json_arr(v, "entities") {
+        return ""
+    }
+    let ents = std.json.Value.get_view(v, "entities") ?? return ""
+    let n = std.json.Value.len(ents)
+    let i = 0
+    while i < n {
+        match std.json.Value.at_view(ents, i) {
+            .Some(ent) => {
+                if json_obj(ent, "vcardArray") {
+                    let arr = std.json.Value.get_view(ent, "vcardArray") ?? return ""
+                    if std.json.Value.is_array(arr) && std.json.Value.len(arr) >= 2 {
+                        match std.json.Value.at_view(arr, 1) {
+                            .Some(vcard) => {
+                                let found = find_in_vcard(vcard, key)
+                                if !found.is_empty() {
+                                    return found
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                }
+            }
+            .None => (),
+        }
+        i += 1
+    }
+    ""
+}
+
+fn extract_rdap_fields(text: str) -> (str, str, str) {
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    if !std.json.Value.is_object(parsed) {
+        return ("", "", "")
+    }
+    let name = json_str(parsed, "name")
+    if name.is_empty() {
+        name = from_entities(parsed, "fn")
+    }
+    let asn = json_num_str(parsed, "startAutnum")
+    if asn.is_empty() {
+        asn = from_entities(parsed, "autonomous-system")
+    }
+    let asn_desc = from_entities(parsed, "fn")
+    let country = json_str(parsed, "country")
+    let out_name = if name.is_empty() { country } else { name }
+    (format_asn(asn, asn_desc), out_name, country)
+}
+
+fn safe_url(s: str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn is_private_or_local(ip: str) -> bool {
+    if ip.contains(":") {
+        let addr = try { std.sys.Ipv6Addr.parse(ip)? } catch { std.Malformed { .. } => return false }
+        let b = std.sys.Ipv6Addr.octets(addr)
+        let all_zero = for i in 0..15 { if b[i] != 0 { break false } } else { true }
+        let mapped = for i in 0..10 { if b[i] != 0 { break false } } else { b[10] == 255 && b[11] == 255 }
+        all_zero && (b[15] == 1 || b[15] == 0) ||
+            (b[0] & 254) == 252 || (b[0] == 254 && (b[1] & 192) == 128) ||
+            b[0] == 255 ||
+            (mapped && is_private_v4([b[12], b[13], b[14], b[15]]))
+    } else {
+        let addr = try { std.sys.Ipv4Addr.parse(ip)? } catch { std.Malformed { .. } => return false }
+        is_private_v4(std.sys.Ipv4Addr.octets(addr))
+    }
+}
+
+fn is_private_v4(b: [u8; 4]) -> bool {
+    b[0] == 0 || b[0] == 10 || b[0] == 127 ||
+        (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+        (b[0] == 192 && b[1] == 168) ||
+        (b[0] == 169 && b[1] == 254) ||
+        (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+}
+
+/// Fetches RDAP data for the scanned IP, following at most two redirects and never failing the scan.
+pub fn enrich_rdap(move info: slime_n_scanner.model.ReconInfo) -> slime_n_scanner.model.ReconInfo needs { http.Call } {
+    if info.scanned_ip.is_empty() {
+        return info
+    }
+    if is_private_or_local(info.scanned_ip) {
+        info.warnings.push("RDAP skipped for a private, local, or link-local address")
+        return info
+    }
+    let ip = info.scanned_ip
+    let url = "https://rdap.org/ip/$ip"
+    let hops: u64 = 0
+    let body = ""
+    while hops <= 2 {
+        let req = http.ClientRequest.get(url)
+        let resp = try { http.Call.execute(req)? } catch {
+            e => {
+                info.warnings.push("RDAP: ${e}")
+                return info
+            }
+        }
+        if resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308 {
+            let loc = http.ClientHeaders.get(resp.headers, "Location") ?? ""
+            if !safe_url(loc) || loc == url {
+                info.warnings.push("RDAP: unsafe or repeated redirect")
+                return info
+            }
+            url = loc
+            hops += 1
+            continue
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            info.warnings.push("RDAP: HTTP ${resp.status}")
+            return info
+        }
+        let bytes = std.num.min(resp.body.len(), 262144)
+        body = std.text.from_utf8_lossy(resp.body[0..bytes])
+        break
+    }
+    if body.is_empty() {
+        return info
+    }
+    let (asn, name, country) = extract_rdap_fields(body)
+    if !asn.is_empty() {
+        info.asn = asn
+    }
+    if !name.is_empty() {
+        info.rdap_name = name
+    }
+    if !country.is_empty() && info.asn_description.is_empty() {
+        info.asn_description = country
+    }
+    info
+}

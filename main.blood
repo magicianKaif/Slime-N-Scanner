@@ -1,0 +1,171 @@
+/// SLIME N SCANNER — Blood edition.
+namespace slime_n_scanner.main
+
+struct ScanJob {
+    ip: str
+    host: str
+    port: u64
+    timeout: f64
+    retries: u64
+    cafile: str
+    launch_delay: f64
+}
+
+pub fn run_self_test() -> bool {
+    let ports = slime_n_scanner.config.parse_port_spec("22,80,443") ?? []
+    if ports.len() != 3 || ports[0] != 22 || ports[2] != 443 { return false }
+    let rejects_nan = try { let _ = slime_n_scanner.config.parse_finite_f64("nan", "--timeout")?; false } catch {
+        slime_n_scanner.config.ConfigError { .. } => true
+    }
+    if !rejects_nan { return false }
+    let range = slime_n_scanner.cve_logic.VersionRange { start_including: "1.2.0", end_excluding: "2.0" }
+    let target = "cpe:2.3:a:acme:widget:1.8.2:*:*:*:*:*:*:*"
+    let criterion = "cpe:2.3:a:acme:widget:*:*:*:*:*:*:*:*"
+    if slime_n_scanner.cve_logic.match_cpe_criteria(target, criterion, range, "") != .True { return false }
+    if !slime_n_scanner.fingerprint.match_probe(.Redis, b"-ERR unknown command\r\n").product.is_empty() { return false }
+    let tls_bytes = std.bytes.Bytes.new()
+    tls_bytes.push_byte(22)
+    tls_bytes.push_byte(3)
+    tls_bytes.push_byte(3)
+    tls_bytes.push_byte(0)
+    tls_bytes.push_byte(0)
+    let tls = slime_n_scanner.tls_inspect.parse_server_hello(tls_bytes.view_of())
+    !tls.is_tls
+}
+
+fn scan_one(ip: str, host: str, port: u64, timeout: f64, retries: u64, cafile: str) -> slime_n_scanner.model.PortResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls } {
+    let result = slime_n_scanner.model.PortResult { port }
+    let attempt: u64 = 0
+    while attempt <= retries {
+        let (state, reason, fd) = slime_n_scanner.net.connect_port(ip, port, timeout)
+        match move fd {
+          .Some(sock) => {
+                result.state = slime_n_scanner.model.PORT_OPEN
+                let first = slime_n_scanner.net.read_bounded(sock, 4096, 300)
+                result.banner = slime_n_scanner.net.safe_text(first)
+                let best = slime_n_scanner.fingerprint.ServiceGuess {}
+                for probe in slime_n_scanner.fingerprint.ordered_probes(port) {
+                    if !first.is_empty() {
+                        let guess = slime_n_scanner.fingerprint.match_probe(probe, first)
+                        if !guess.product.is_empty() || guess.tls_hint {
+                            best = guess
+                            break
+                        }
+                    }
+                    let payload = slime_n_scanner.fingerprint.probe_payload(probe, host)
+                    let response = slime_n_scanner.net.send_and_read(sock, payload, 4096, 350)
+                    let guess = slime_n_scanner.fingerprint.match_probe(probe, response)
+                    if !guess.product.is_empty() || guess.tls_hint {
+                        best = guess
+                        if result.banner.is_empty() { result.banner = slime_n_scanner.net.safe_text(response) }
+                        break
+                    }
+                }
+                result.product = best.product
+                result.version = best.version
+                result.detected_os = best.detected_os
+                result.confidence = best.confidence
+                result.cpe = best.cpe
+                result.probe_used = best.probe_used
+                std.sys.Net.close_quiet(move sock)
+                let tls_port = port == 443 || port == 465 || port == 636 || port == 853 || port == 989 || port == 990 || port == 992 || port == 993 || port == 995 || port == 8443 || port == 9443
+                if best.tls_hint || tls_port {
+                    result.tls = slime_n_scanner.tls_inspect.inspect_tls(ip, port, host, timeout, cafile, slime_n_scanner.net.is_ip_literal(host))
+                }
+            return result
+          }
+          .None => {
+            result.state = state.clone()
+            result.reason = reason.clone()
+          },
+        }
+        if state != slime_n_scanner.model.PORT_FILTERED || attempt == retries { break }
+        attempt += 1
+    }
+    result
+}
+
+fn scan_job(job: ScanJob) -> slime_n_scanner.model.PortResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, std.tasks.Tasks } {
+    if job.launch_delay > 0.0 { let _ = std.tasks.sleep(std.time.millis((job.launch_delay * 1000.0).to_i64())) ?? () }
+    scan_one(job.ip, job.host, job.port, job.timeout, job.retries, job.cafile)
+}
+
+fn run_scan(move c: slime_n_scanner.config.ScanConfig) -> slime_n_scanner.model.ScanReport needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, http.Call, std.tasks.Tasks } {
+    let resolved = slime_n_scanner.net.resolve_target(c.target)
+    let report = slime_n_scanner.model.ScanReport { target: c.target.clone(), recon: resolved.info.clone() }
+    report.generated_utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    if !resolved.ok {
+        report.warnings.push("Target resolution failed: ${resolved.error}")
+        return report
+    }
+    report.scanned_ip = resolved.info.scanned_ip
+    report.recon = slime_n_scanner.recon.enrich_rdap(move report.recon)
+    for warning in report.recon.warnings { report.warnings.push(warning.clone()) }
+    if !c.no_cve {
+        report.warnings.push("NVD reports candidate CVEs from virtual CPE matching; detailed configuration trees remain marked NEEDS VERIFICATION")
+    }
+    let start: u64 = 0
+    while start < c.ports.len() {
+        let end = std.num.min(start + c.threads, c.ports.len())
+        let jobs: Vec<ScanJob> = []
+        for ix in start..end {
+            jobs.push(ScanJob { ip: report.scanned_ip.clone(), host: c.target.clone(), port: c.ports[ix], timeout: c.timeout, retries: c.retries, cafile: c.cafile.clone(), launch_delay: (ix - start).to_f64() * c.delay })
+        }
+        let scanned = std.tasks.par_map_dynamic(jobs, 1, scan_job)
+        for r in move scanned {
+            if !c.no_cve && r.state == slime_n_scanner.model.PORT_OPEN && !r.cpe.is_empty() {
+                let lookup = slime_n_scanner.nvd.lookup(r.cpe, r.version, c.severity, c.api_key, c.cache_ttl)
+                if lookup.ok {
+                    r.cves = lookup.assessment
+                } else {
+                    r.cves.status = slime_n_scanner.model.VULN_LOOKUP_FAILED
+                    r.cves.uncertainty_reason = lookup.error
+                }
+            }
+            if r.state == slime_n_scanner.model.PORT_OPEN { report.open_ports += 1 }
+            report.results.push(move r)
+            report.ports_scanned += 1
+        }
+        start = end
+        if c.delay > 0.0 && start < c.ports.len() {
+            let _ = std.tasks.sleep(std.time.millis((c.delay * 1000.0).to_i64())) ?? ()
+        }
+    }
+    report
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let config = try { slime_n_scanner.config.parse_args(args)? } catch {
+        e => {
+            std.sys.Stdio.write_out("Error: ${e.message}\n") ?? ()
+            return 2
+        }
+    }
+    if config.help {
+        std.sys.Stdio.write_out(slime_n_scanner.config.help_text()) ?? ()
+        return 0
+    }
+    if config.self_test {
+        if run_self_test() {
+            std.sys.Stdio.write_out("Blood scanner self-test passed.\n") ?? ()
+            return 0
+        }
+        std.sys.Stdio.write_out("Blood scanner self-test failed.\n") ?? ()
+        return 1
+    }
+    let json_out = config.json_out.clone()
+    let html_out = config.html_out.clone()
+    let report = provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host, http.Call.FromClient } { run_scan(move config) }
+    let text = slime_n_scanner.report.render_text(report)
+    std.sys.Stdio.write_out(text) ?? ()
+    if !json_out.is_empty() && !slime_n_scanner.report.write_text(json_out, slime_n_scanner.report.render_json(report)) {
+        std.sys.Stdio.write_out("Failed to write JSON report: ${json_out}\n") ?? ()
+        return 1
+    }
+    if !html_out.is_empty() && !slime_n_scanner.report.write_text(html_out, slime_n_scanner.report.render_html(report)) {
+        std.sys.Stdio.write_out("Failed to write HTML report: ${html_out}\n") ?? ()
+        return 1
+    }
+    0
+}

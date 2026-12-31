@@ -1,0 +1,16 @@
+Package {
+    name: "slime_n_scanner"
+    version: "2.0.0"
+    entry: "slime_n_scanner.main"
+    deps: [
+        Dep { name: "html", source: .Blood },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,105 @@
+/// Shared report and scan-result types for SLIME N SCANNER (Blood edition).
+namespace slime_n_scanner.model
+
+pub const PORT_OPEN: str = "OPEN"
+pub const PORT_CLOSED: str = "CLOSED"
+pub const PORT_FILTERED: str = "FILTERED_OR_NO_RESPONSE"
+pub const PORT_UNREACHABLE: str = "UNREACHABLE"
+pub const PORT_ERROR: str = "ERROR"
+
+pub const VULN_CONFIRMED: str = "CONFIRMED VULNERABLE"
+pub const VULN_POTENTIAL: str = "POTENTIALLY AFFECTED"
+pub const VULN_NEEDS_VERIFICATION: str = "NEEDS VERIFICATION"
+pub const VULN_NOT_MATCHED: str = "NOT MATCHED"
+pub const VULN_LOOKUP_FAILED: str = "LOOKUP FAILED"
+pub const VULN_PARTIAL: str = "PARTIAL RESULTS"
+
+pub const CONF_HIGH: str = "HIGH"
+pub const CONF_MEDIUM: str = "MEDIUM"
+pub const CONF_LOW: str = "LOW"
+pub const CONF_UNKNOWN: str = "UNKNOWN"
+
+@derive(std.Eq, std.Json)
+pub struct ReconInfo {
+    pub target: str = ""
+    pub hostname: str = ""
+    pub target_type: str = "unknown"
+    pub dns_status: str = "UNKNOWN"
+    pub scanned_ip: str = ""
+    pub ipv4_addresses: Vec<str> = []
+    pub ipv6_addresses: Vec<str> = []
+    pub resolved_addresses: Vec<str> = []
+    pub rdap_name: str = ""
+    pub asn: str = ""
+    pub asn_description: str = ""
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Eq, std.Json)
+pub struct TlsInfo {
+    pub is_tls: bool = false
+    pub version: str = ""
+    pub classification: str = "NONE"
+    pub subject: str = ""
+    pub issuer: str = ""
+    pub san: Vec<str> = []
+    pub not_before: str = ""
+    pub not_after: str = ""
+    pub alpn: str = ""
+    pub cipher_suite: str = ""
+    pub chain_len: u64 = 0
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Eq, std.Json)
+pub struct CveAssessment {
+    pub status: str = "NOT ASSESSED"
+    pub cve_id: str = ""
+    pub severity: str = "UNKNOWN"
+    pub cvss_score: f64 = 0.0
+    pub description: str = ""
+    pub cpe: str = ""
+    pub logical_expression: str = ""
+    pub conditions_satisfied: Vec<str> = []
+    pub conditions_unresolved: Vec<str> = []
+    pub uncertainty_reason: str = ""
+    pub matched_cves: Vec<str> = []
+    pub cve_count: u64 = 0
+}
+
+@derive(std.Eq, std.Json)
+pub struct PortResult {
+    pub port: u64 = 0
+    pub state: str = PORT_FILTERED
+    pub reason: str = ""
+    pub banner: str = ""
+    pub product: str = ""
+    pub version: str = ""
+    pub detected_os: str = ""
+    pub confidence: str = CONF_UNKNOWN
+    pub cpe: str = ""
+    pub probe_used: str = ""
+    pub tls: TlsInfo = TlsInfo {}
+    pub cves: CveAssessment = CveAssessment {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct ScanReport {
+    pub scanner: str = "SLIME N SCANNER v2.0 (Blood)"
+    pub generated_utc: str = ""
+    pub target: str = ""
+    pub scanned_ip: str = ""
+    pub ports_scanned: u64 = 0
+    pub open_ports: u64 = 0
+    pub recon: ReconInfo = ReconInfo {}
+    pub results: Vec<PortResult> = []
+    pub warnings: Vec<str> = []
+}
+
+pub fn new_tls() -> TlsInfo {
+    TlsInfo {}
+}
+
+pub fn new_cve_assessment() -> CveAssessment {
+    CveAssessment {}
+}

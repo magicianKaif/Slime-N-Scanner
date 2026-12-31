@@ -1,0 +1,336 @@
+/// Pure CVE applicability logic: version comparison, CPE matching, three-valued AND/OR, CVSS.
+namespace slime_n_scanner.cve_logic
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+pub fn tri_and(a: Tri, b: Tri) -> Tri {
+    match (a, b) {
+        (.False, _) => .False,
+        (_, .False) => .False,
+        (.True, .True) => .True,
+        _ => .Unknown,
+    }
+}
+
+pub fn tri_or(a: Tri, b: Tri) -> Tri {
+    match (a, b) {
+        (.True, _) => .True,
+        (_, .True) => .True,
+        (.False, .False) => .False,
+        _ => .Unknown,
+    }
+}
+
+pub fn tri_not(a: Tri) -> Tri {
+    match a {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct VersionRange {
+    pub start_including: str = ""
+    pub start_excluding: str = ""
+    pub end_including: str = ""
+    pub end_excluding: str = ""
+}
+
+pub fn range_is_empty(r: VersionRange) -> bool {
+    r.start_including.is_empty() && r.start_excluding.is_empty() &&
+        r.end_including.is_empty() && r.end_excluding.is_empty()
+}
+
+fn version_parts(s: str) -> Vec<u64> {
+    let clean = s.trim()
+    let lower = std.text.ascii_lower_str(clean)
+    let cut = lower.len()
+    let i = 0
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b < 48 || b > 57 {
+            if b == 46 || b == 45 || b == 95 || b == 43 {
+                i += 1
+            } else {
+                cut = i
+                break
+            }
+        }
+        i += 1
+    }
+    let parts: Vec<u64> = []
+    let numeric: str = clean[0..cut].clone()
+    for segment in numeric.split(".") {
+        let num: u64 = 0
+        let digits: u64 = 0
+        for j in 0..segment.len() {
+            let c = segment.byte(j)
+            if c >= 48 && c <= 57 {
+                num = num * 10 + (c - 48).to_u64()
+                digits += 1
+            } else {
+                break
+            }
+        }
+        if digits > 0 {
+            parts.push(num)
+        }
+    }
+    parts
+}
+
+/// Numeric dotted-version comparison; prerelease suffixes sort before the release.
+pub fn compare_versions(a: str, b: str) -> std.Ordering {
+    let pa = version_parts(a)
+    let pb = version_parts(b)
+    let n = std.num.max(pa.len(), pb.len())
+    let i = 0
+    while i < n {
+        let x = pa.get(i) ?? 0
+        let y = pb.get(i) ?? 0
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        i += 1
+    }
+    let sa = std.text.ascii_lower_str(a)
+    let sb = std.text.ascii_lower_str(b)
+    let pre_a = sa.contains("rc") || sa.contains("beta") || sa.contains("alpha") || sa.contains("dev")
+    let pre_b = sb.contains("rc") || sb.contains("beta") || sb.contains("alpha") || sb.contains("dev")
+    if pre_a && !pre_b { return .Less }
+    if !pre_a && pre_b { return .Greater }
+    sa.cmp(sb)
+}
+
+pub fn version_in_range(v: str, r: VersionRange) -> bool {
+    if v.is_empty() || v == "*" || v == "-" {
+        return false
+    }
+    if !r.start_including.is_empty() && compare_versions(v, r.start_including) == .Less {
+        return false
+    }
+    if !r.start_excluding.is_empty() && compare_versions(v, r.start_excluding) != .Greater {
+        return false
+    }
+    if !r.end_including.is_empty() && compare_versions(v, r.end_including) == .Greater {
+        return false
+    }
+    if !r.end_excluding.is_empty() && compare_versions(v, r.end_excluding) != .Less {
+        return false
+    }
+    true
+}
+
+fn version_uncertain(v: str) -> bool {
+    let lower = std.text.ascii_lower_str(v)
+    lower.contains("~") || lower.contains(".el") || lower.contains("ubuntu") ||
+        lower.contains("debian") || lower.contains("+dfsg") || lower.contains(":")
+}
+
+/// Splits a CPE 2.3 formatted string into 11 attributes, honoring CPE escaping.
+pub fn split_cpe23(cpe: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !cpe.starts_with("cpe:2.3:") {
+        return out
+    }
+    let body = cpe[8..]
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 92 && i + 1 < body.len() {
+            cur.push_byte(body.byte(i + 1))
+            i += 2
+        } else if b == 58 {
+            out.push(cur.to_str() ?? "")
+            cur = std.bytes.Bytes.new()
+            i += 1
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    out.push(cur.to_str() ?? "")
+    out
+}
+
+fn cpe_field(parts: Vec<str>, idx: u64) -> str {
+    parts.get(idx) ?? "*"
+}
+
+/// Evaluates one CPE match criterion against the target product CPE and optional OS hint.
+/// Different products are a conclusive non-match; OS CPEs remain conservative `Unknown`.
+pub fn match_cpe_criteria(target_cpe: str, match_cpe: str, range: VersionRange, target_os: str) -> Tri {
+    let t = split_cpe23(target_cpe)
+    let m = split_cpe23(match_cpe)
+    if t.len() != 11 || m.len() != 11 {
+        return .Unknown
+    }
+    let t_part = cpe_field(t, 0)
+    let m_part = cpe_field(m, 0)
+    if t_part != m_part && t_part != "*" && m_part != "*" {
+        return .False
+    }
+    let t_vendor = std.text.ascii_lower_str(cpe_field(t, 1))
+    let m_vendor = std.text.ascii_lower_str(cpe_field(m, 1))
+    let t_product = std.text.ascii_lower_str(cpe_field(t, 2))
+    let m_product = std.text.ascii_lower_str(cpe_field(m, 2))
+    if m_vendor != "*" && t_vendor != "*" && t_vendor != m_vendor {
+        return .False
+    }
+    if m_product != "*" && t_product != "*" && t_product != m_product {
+        return .False
+    }
+    if m_part == "o" {
+        // Banner OS hints are coarse; never elevate them to a confirmed OS CPE match.
+        return .Unknown
+    }
+    let t_version = cpe_field(t, 3)
+    if t_version == "*" || t_version == "-" { return .Unknown }
+    let m_version = cpe_field(m, 3)
+    if version_uncertain(t_version) { return .Unknown }
+    if version_parts(t_version).is_empty() { return .Unknown }
+    if m_version == "*" || m_version == "-" {
+        if !range_is_empty(range) {
+            return if version_in_range(t_version, range) { .True } else { .False }
+        }
+        return .Unknown
+    }
+    if !range_is_empty(range) {
+        return if version_in_range(t_version, range) { .True } else { .False }
+    }
+    if compare_versions(t_version, m_version) == .Equal {
+        return .True
+    }
+    .False
+}
+
+@derive(std.Eq, std.Show)
+pub struct Condition {
+    pub label: str = ""
+    pub cpe: str = ""
+    pub vulnerable: bool = true
+    pub state: Tri = .Unknown
+    pub note: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub enum TriExpr {
+    Cond(Condition),
+    And(Vec<TriExpr>),
+    Or(Vec<TriExpr>),
+}
+
+@derive(std.Eq, std.Show)
+pub struct EvalResult {
+    pub value: Tri = .Unknown
+    pub satisfied: Vec<str> = []
+    pub unresolved: Vec<str> = []
+    pub vulnerable_satisfied: bool = false
+    pub unresolved_vulnerable: bool = false
+    pub non_vuln_only: bool = false
+}
+
+fn merge_eval(a: EvalResult, b: EvalResult, is_and: bool) -> EvalResult {
+    let out = EvalResult {}
+    out.value = if is_and { tri_and(a.value, b.value) } else { tri_or(a.value, b.value) }
+    for label in a.satisfied { out.satisfied.push(label.clone()) }
+    for label in b.satisfied { out.satisfied.push(label.clone()) }
+    for label in a.unresolved { out.unresolved.push(label.clone()) }
+    for label in b.unresolved { out.unresolved.push(label.clone()) }
+    out.vulnerable_satisfied = a.vulnerable_satisfied || b.vulnerable_satisfied
+    out.unresolved_vulnerable = a.unresolved_vulnerable || b.unresolved_vulnerable
+    out.non_vuln_only = (a.non_vuln_only && b.non_vuln_only) && !out.vulnerable_satisfied
+    out
+}
+
+pub fn evaluate_expr(e: TriExpr) -> EvalResult {
+    match e {
+        .Cond(c) => {
+            let out = EvalResult { value: c.state }
+            let label = c.label.clone()
+            match c.state {
+                .True => {
+                    out.satisfied.push(label)
+                    if c.vulnerable {
+                        out.vulnerable_satisfied = true
+                        out.non_vuln_only = false
+                    } else {
+                        out.non_vuln_only = true
+                    }
+                }
+                .Unknown => {
+                    out.unresolved.push(label)
+                    if c.vulnerable {
+                        out.unresolved_vulnerable = true
+                    }
+                }
+                .False => (),
+            }
+            out
+        }
+        .And(items) => {
+            let acc = EvalResult { value: .True, non_vuln_only: true }
+            for item in items {
+                acc = merge_eval(acc, evaluate_expr(item), true)
+            }
+            acc
+        }
+        .Or(items) => {
+            let acc = EvalResult { value: .False, non_vuln_only: true }
+            for item in items {
+                acc = merge_eval(acc, evaluate_expr(item), false)
+            }
+            acc
+        }
+    }
+}
+
+/// Maps an evaluation to the documented vulnerability status.
+/// Fix: an unresolved vulnerable condition can never yield NOT MATCHED.
+pub fn status_of_eval(eval: EvalResult) -> (str, str) {
+    match eval.value {
+        .False => (slime_n_scanner.model.VULN_NOT_MATCHED, "all applicability branches conclusively false"),
+        .Unknown => (slime_n_scanner.model.VULN_NEEDS_VERIFICATION, "one or more applicability conditions could not be verified"),
+        .True => {
+            if eval.unresolved_vulnerable {
+                (slime_n_scanner.model.VULN_NEEDS_VERIFICATION, "a vulnerable condition is unverified alongside a satisfied branch")
+            } else if eval.vulnerable_satisfied {
+                (slime_n_scanner.model.VULN_CONFIRMED, "vulnerable CPE match satisfied")
+            } else if eval.non_vuln_only {
+                (slime_n_scanner.model.VULN_NOT_MATCHED, "satisfied solely by non-vulnerable environmental CPEs")
+            } else {
+                (slime_n_scanner.model.VULN_NEEDS_VERIFICATION, "applicability satisfied without a vulnerable product condition")
+            }
+        }
+    }
+}
+
+pub fn sev_rank(s: str) -> u64 {
+    match std.text.ascii_upper_str(s) {
+        "CRITICAL" => 4,
+        "HIGH" => 3,
+        "MEDIUM" => 2,
+        "LOW" => 1,
+        _ => 0,
+    }
+}
+
+/// Fix: derive severity from the CVSS base score when NVD omits `baseSeverity`.
+pub fn severity_from_score(score: f64) -> str {
+    if score >= 9.0 { "CRITICAL" }
+    else if score >= 7.0 { "HIGH" }
+    else if score >= 4.0 { "MEDIUM" }
+    else if score > 0.0 { "LOW" }
+    else { "UNKNOWN" }
+}
+
+pub fn normalize_severity(declared: str, score: f64) -> str {
+    let s = std.text.ascii_upper_str(declared)
+    if sev_rank(s) > 0 { s } else { severity_from_score(score) }
+}

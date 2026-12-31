@@ -1,0 +1,75 @@
+/// Safe text, JSON, and HTML report rendering with export error propagation.
+namespace slime_n_scanner.report
+
+pub fn render_text(report: slime_n_scanner.model.ScanReport) -> str {
+    let out = "SLIME N SCANNER (Blood)\nGenerated UTC: ${report.generated_utc}\nTarget: ${report.target}\nScanned IP: ${report.scanned_ip}\nPorts scanned: ${report.ports_scanned}; open: ${report.open_ports}\n"
+    if !report.recon.dns_status.is_empty() {
+        out.push("DNS: ${report.recon.dns_status}\n")
+    }
+    if !report.recon.rdap_name.is_empty() { out.push("RDAP: ${report.recon.rdap_name}\n") }
+    if !report.recon.asn.is_empty() { out.push("ASN: ${report.recon.asn}\n") }
+    for warning in report.warnings {
+        out.push("Warning: $warning\n")
+    }
+    for r in report.results {
+        out.push("\n${r.port}/tcp ${r.state}")
+        if !r.product.is_empty() {
+            out.push("  ${r.product}")
+            if !r.version.is_empty() { out.push(" ${r.version}") }
+        }
+        if !r.detected_os.is_empty() { out.push("  OS hint: ${r.detected_os}") }
+        if !r.reason.is_empty() { out.push("  Reason: ${r.reason}") }
+        if !r.banner.is_empty() { out.push("\n  Banner: ${r.banner}") }
+        if r.tls.is_tls {
+            out.push("\n  TLS: ${r.tls.version} (${r.tls.classification})")
+            if !r.tls.subject.is_empty() { out.push("\n  Certificate subject: ${r.tls.subject}") }
+            if !r.tls.issuer.is_empty() { out.push("\n  Certificate issuer: ${r.tls.issuer}") }
+            if !r.tls.san.is_empty() { out.push("\n  SAN: ${std.text.join(r.tls.san, ", ")}") }
+        }
+        if !r.cves.status.is_empty() {
+            out.push("\n  CVE: ${r.cves.status}")
+            if !r.cves.cve_id.is_empty() { out.push(" — ${r.cves.cve_id} ${r.cves.severity} CVSS ${r.cves.cvss_score}") }
+            if !r.cves.matched_cves.is_empty() { out.push("\n  Candidates: ${std.text.join(r.cves.matched_cves, ", ")}") }
+            if !r.cves.logical_expression.is_empty() { out.push("\n  Applicability: ${r.cves.logical_expression}") }
+            for cond in r.cves.conditions_satisfied { out.push("\n  Satisfied: $cond") }
+            for cond in r.cves.conditions_unresolved { out.push("\n  Unresolved: $cond") }
+            if !r.cves.uncertainty_reason.is_empty() { out.push("\n  Uncertainty: ${r.cves.uncertainty_reason}") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn render_json(report: slime_n_scanner.model.ScanReport) -> str {
+    std.json.encode_pretty(report)
+}
+
+fn esc(s: str) -> str {
+    html.escape_text(s)
+}
+
+pub fn render_html(report: slime_n_scanner.model.ScanReport) -> str {
+    let out = "<!doctype html><html><head><meta charset=\"utf-8\"><title>SLIME N SCANNER report</title><style>body{font:15px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;border:1px solid #bbb;text-align:left}pre{white-space:pre-wrap}</style></head><body><h1>SLIME N SCANNER</h1><p>Generated UTC: ${esc(report.generated_utc)}</p><p>Target: <b>${esc(report.target)}</b>; scanned IP: ${esc(report.scanned_ip)}; ports: ${report.ports_scanned}; open: ${report.open_ports}</p>"
+    if !report.recon.rdap_name.is_empty() { out.push("<p>RDAP: ${esc(report.recon.rdap_name)}</p>") }
+    if !report.recon.asn.is_empty() { out.push("<p>ASN: ${esc(report.recon.asn)}</p>") }
+    out.push("<table><thead><tr><th>Port</th><th>State</th><th>Service</th><th>Version</th><th>OS hint</th><th>TLS</th><th>CVE status</th></tr></thead><tbody>")
+    for r in report.results {
+        let cve_summary = r.cves.status.clone()
+        if !r.cves.cve_id.is_empty() { cve_summary.push(" — ${r.cves.cve_id} ${r.cves.severity} CVSS ${r.cves.cvss_score}") }
+        if !r.cves.matched_cves.is_empty() { cve_summary.push("; ${std.text.join(r.cves.matched_cves, ", ")}") }
+        out.push("<tr><td>${r.port}/tcp</td><td>${esc(r.state)} ${esc(r.reason)}</td><td>${esc(r.product)}</td><td>${esc(r.version)}</td><td>${esc(r.detected_os)}</td><td>${esc(r.tls.version)} ${esc(r.tls.classification)}</td><td>${esc(cve_summary)}</td></tr>")
+        if !r.banner.is_empty() { out.push("<tr><td colspan=\"7\"><pre>${esc(r.banner)}</pre></td></tr>") }
+        if !r.cves.logical_expression.is_empty() { out.push("<tr><td colspan=\"7\">Applicability: ${esc(r.cves.logical_expression)}</td></tr>") }
+        for cond in r.cves.conditions_satisfied { out.push("<tr><td colspan=\"7\">Satisfied: ${esc(cond)}</td></tr>") }
+        for cond in r.cves.conditions_unresolved { out.push("<tr><td colspan=\"7\">Unresolved: ${esc(cond)}</td></tr>") }
+        if !r.cves.uncertainty_reason.is_empty() { out.push("<tr><td colspan=\"7\">Uncertainty: ${esc(r.cves.uncertainty_reason)}</td></tr>") }
+    }
+    out.push("</tbody></table>")
+    for warning in report.warnings { out.push("<p>Warning: ${esc(warning)}</p>") }
+    out.push("</body></html>")
+    out
+}
+
+pub fn write_text(path: str, contents: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, contents)?; true } catch { std.sys.IoError { .. } => false }
+}

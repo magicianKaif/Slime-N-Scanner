@@ -1,0 +1,16 @@
+# Blood build output
+/main
+
+# Python local environment and bytecode
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+
+# Scanner runtime cache and local reports
+/.slime_n_scanner_cache/
+*-scan.json
+*-scan.html
+
+# Local assistant/session artifacts
+/codex-session-*.md

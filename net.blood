@@ -1,0 +1,295 @@
+/// DNS resolution, TCP connect scanning, and bounded banner reads.
+namespace slime_n_scanner.net
+
+@derive(std.Eq, std.Show)
+pub struct NetError {
+    pub message: str
+}
+
+pub fn is_ip_literal(raw: str) -> bool {
+    let s = raw.trim()
+    let bare: str = if s.starts_with("[") && s.ends_with("]") { s[1..s.len() - 1].clone() } else { s }
+    if bare.contains(":") {
+        (try { let _ = std.sys.Ipv6Addr.parse(bare)?; true } catch { std.Malformed { .. } => false })
+    } else {
+        (try { let _ = std.sys.Ipv4Addr.parse(bare)?; true } catch { std.Malformed { .. } => false })
+    }
+}
+
+pub fn canonical_ip(raw: str) -> str {
+    let s = raw.trim()
+    let bare: str = if s.starts_with("[") && s.ends_with("]") { s[1..s.len() - 1].clone() } else { s }
+    if bare.contains(":") {
+        (try { std.sys.Ipv6Addr.text(std.sys.Ipv6Addr.parse(bare)?) } catch { std.Malformed { .. } => bare })
+    } else {
+        (try { std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.parse(bare)?) } catch { std.Malformed { .. } => bare })
+    }
+}
+
+pub fn socket_addr(ip: str, port: u64) -> Option<std.sys.SocketAddr> {
+    if port < 1 || port > 65535 {
+        return .None
+    }
+    let p: u16 = port.to_u16()
+    if ip.contains(":") {
+        let parsed = try { std.sys.Ipv6Addr.parse(ip)? } catch { std.Malformed { .. } => return .None }
+        .Some(std.sys.SocketAddr.V6 { ip: parsed, port: p })
+    } else {
+        let parsed = try { std.sys.Ipv4Addr.parse(ip)? } catch { std.Malformed { .. } => return .None }
+        .Some(std.sys.SocketAddr.V4 { ip: parsed, port: p })
+    }
+}
+
+pub fn encode_ip_for_url(ip: str) -> str {
+    if ip.contains(":") { "[$ip]" } else { ip }
+}
+
+@derive(std.Eq)
+pub struct ResolveOutcome {
+    pub info: slime_n_scanner.model.ReconInfo
+    pub ok: bool
+    pub error: str
+}
+
+/// Resolves a hostname/IP with `std.sys.Dns`, never panicking on invalid names or resolver errors.
+pub fn resolve_target(target: str) -> ResolveOutcome needs { std.sys.Dns } {
+    let cleaned = target.trim()
+    let bare: str = if cleaned.starts_with("[") && cleaned.ends_with("]") {
+        cleaned[1..cleaned.len() - 1].clone()
+    } else {
+        cleaned.clone()
+    }
+    let info = slime_n_scanner.model.ReconInfo { target: target.clone() }
+    if is_ip_literal(bare) {
+        let ip = canonical_ip(bare)
+        info.scanned_ip = ip.clone()
+        info.target_type = if ip.contains(":") { "ipv6" } else { "ipv4" }
+        info.dns_status = "DIRECT_IP"
+        info.hostname = ""
+        info.resolved_addresses.push(ip.clone())
+        if ip.contains(":") { info.ipv6_addresses.push(ip) } else { info.ipv4_addresses.push(ip) }
+        return ResolveOutcome { info, ok: true, error: "" }
+    }
+    let result = try { std.sys.Dns.resolve(bare)? } catch {
+        e => {
+            info.dns_status = match e {
+                .InvalidHost { .. } => "INVALID_HOST",
+                .NotFound { .. } => "NXDOMAIN",
+                .TemporaryFailure { .. } => "TEMPORARY_FAILURE",
+                .ServerFailure { .. } => "SERVER_FAILURE",
+                .OutOfMemory { .. } => "OUT_OF_MEMORY",
+                _ => "RESOLUTION_FAILED",
+            }
+            let msg = "${e}"
+            info.warnings.push("DNS: $msg")
+            return ResolveOutcome { info, ok: false, error: msg }
+        }
+    }
+    info.hostname = bare.clone()
+    info.dns_status = "RESOLVED"
+    info.target_type = "hostname"
+    let first_v4 = ""
+    for addr in result {
+        if addr.contains(":") {
+            if !info.ipv6_addresses.contains(addr) {
+                info.ipv6_addresses.push(addr.clone())
+            }
+        } else if !info.ipv4_addresses.contains(addr) {
+            info.ipv4_addresses.push(addr.clone())
+        }
+        if !info.resolved_addresses.contains(addr) {
+            info.resolved_addresses.push(addr.clone())
+        }
+        if first_v4.is_empty() && !addr.contains(":") {
+            first_v4 = addr.clone()
+        }
+    }
+    if info.resolved_addresses.is_empty() {
+        info.dns_status = "NXDOMAIN"
+        info.warnings.push("DNS returned no usable A/AAAA records")
+        return ResolveOutcome { info, ok: false, error: "no addresses" }
+    }
+    if !first_v4.is_empty() {
+        info.scanned_ip = first_v4
+    } else {
+        info.scanned_ip = info.ipv6_addresses[0].clone()
+    }
+    ResolveOutcome { info, ok: true, error: "" }
+}
+
+fn timespec_of(seconds: f64) -> std.os.Timespec {
+    let t = std.f64.clamp(seconds, 0.001, 120.0)
+    let secs = t.floor()
+    let nsecs = ((t - secs) * 1000000000.0).round()
+    let s = secs.to_i64()
+    let ns = if nsecs >= 1000000000.0 { 0 } else { nsecs.to_i64() }
+    std.os.Timespec { sec: s, nsec: ns }
+}
+
+/// Maps an I/O error to the scanner's port-state vocabulary using portable errno constants.
+pub fn classify_connect_error(e: std.sys.IoError) -> (str, str) {
+    match e.kind {
+        .TimedOut => (slime_n_scanner.model.PORT_FILTERED, "connection timed out"),
+        .Denied | .NotPermitted => (slime_n_scanner.model.PORT_FILTERED, "connection blocked"),
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED {
+                (slime_n_scanner.model.PORT_CLOSED, "connection refused")
+            } else if code == std.os.ENETUNREACH {
+                (slime_n_scanner.model.PORT_UNREACHABLE, "network unreachable")
+            } else if code == std.os.EHOSTUNREACH {
+                (slime_n_scanner.model.PORT_UNREACHABLE, "host unreachable")
+            } else if code == std.os.ECONNRESET || code == std.os.ECONNABORTED || code == std.os.EPIPE {
+                (slime_n_scanner.model.PORT_FILTERED, "connection reset")
+            } else if code == std.os.ETIMEDOUT {
+                (slime_n_scanner.model.PORT_FILTERED, "connection timed out")
+            } else if code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT {
+                (slime_n_scanner.model.PORT_ERROR, "unsupported address family")
+            } else if code == std.os.EMFILE || code == std.os.ENFILE {
+                (slime_n_scanner.model.PORT_ERROR, "descriptor limit reached")
+            } else if code == std.os.EINVAL {
+                (slime_n_scanner.model.PORT_ERROR, "invalid argument")
+            } else {
+                (slime_n_scanner.model.PORT_ERROR, "errno $code")
+            }
+        }
+        .Invalid => (slime_n_scanner.model.PORT_ERROR, "invalid address or descriptor"),
+        _ => (slime_n_scanner.model.PORT_ERROR, "unexpected I/O error"),
+    }
+}
+
+/// Connects to one port, returning either `(OPEN, fd)` or `(state, reason)`.
+pub fn connect_port(ip: str, port: u64, timeout: f64) -> (str, str, Option<std.os.Fd>) needs { std.sys.Net } {
+    let addr = socket_addr(ip, port) ?? return (slime_n_scanner.model.PORT_ERROR, "invalid address", .None)
+    let ts = timespec_of(timeout)
+    let fd = try { std.sys.Net.connect(addr, .Some(ts))? } catch {
+        e => {
+            let (state, reason) = classify_connect_error(e)
+            return (state, reason, .None)
+        }
+    }
+    (slime_n_scanner.model.PORT_OPEN, "", .Some(fd))
+}
+
+/// Reads at most `max_bytes` within `timeout_ms`, using non-blocking I/O and Poll for deadlines.
+pub fn read_bounded(fd: std.os.Fd, max_bytes: u64, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } {
+    let cap = std.num.min(max_bytes, 16384)
+    if cap == 0 {
+        return []
+    }
+    std.sys.Net.set_nonblocking(fd, true) ?? return []
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return [] }
+    let _ = try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.WAKE_TOKEN, std.sys.Interest.of(.Readable))? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Poll.close(mut poller) ?? ()
+            return []
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let total = 0
+    let remaining_ms = timeout_ms
+    let events: Vec<std.sys.PollEvent> = []
+    while total < cap && remaining_ms > 0 {
+        let wait_ns = remaining_ms * 1000000
+        let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0 }
+        if ready == 0 {
+            break
+        }
+        let want = std.num.min(cap - total, 4096)
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 {
+            break
+        }
+        total += got
+        if total >= 64 {
+            let quiet = try { std.sys.Poll.wait(mut poller, mut events, .Some(120000000))? } catch { std.sys.IoError { .. } => 0 }
+            if quiet == 0 {
+                break
+            }
+            remaining_ms = remaining_ms - 120
+        } else {
+            remaining_ms = remaining_ms - 50
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Sends a probe payload and reads the response with a hard deadline.
+pub fn send_and_read(fd: std.os.Fd, payload: [u8], max_bytes: u64, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } {
+    if !payload.is_empty() {
+        try { std.sys.Net.send(fd, payload)? } catch { std.sys.IoError { .. } => return [] }
+    }
+    read_bounded(fd, max_bytes, timeout_ms)
+}
+
+/// Converts raw bytes to printable ASCII, stripping control bytes and non-ASCII noise.
+/// Keeping banner text single-line and control-free makes both terminal and HTML output safe.
+pub fn safe_text(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let run: u64 = 0
+    for b in bytes {
+        if b >= 32 && b <= 126 {
+            if run == 0 || out.len() < 512 {
+                out.push_byte(b)
+                run += 1
+            }
+        } else if out.len() > 0 {
+            let last = out.view_of()[out.len() - 1]
+            if last != 32 {
+                out.push_byte(32)
+            }
+        }
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+/// Extracts a plausible version token (digits with optional dots/letters), never trusting banner markup.
+pub fn extract_version(text: str, max_len: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i = 0
+    while i < n {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            let start = i
+            let j = i
+            while j < n && (j - start) < max_len {
+                let c = bytes[j]
+                let ok = (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 95 ||
+                    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                if !ok {
+                    break
+                }
+                j += 1
+            }
+            let token: str = text[start..j].clone()
+            let trimmed = trim_version_tail(move token)
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    ""
+}
+
+fn trim_version_tail(move s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let last = s.byte(end - 1)
+        if last == 46 || last == 45 || last == 95 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+pub fn ascii_contains(needle: str, haystack: str) -> bool {
+    haystack.contains(needle)
+}
+

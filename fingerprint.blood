@@ -1,0 +1,401 @@
+/// Service probes, banner parsing, OS hints, and CPE construction.
+namespace slime_n_scanner.fingerprint
+
+@derive(std.Eq, Copy)
+pub enum ProbeKind {
+    HttpGet,
+    Ssh,
+    Ftp,
+    Smtp,
+    Redis,
+    Mysql,
+    Postgres,
+    Memcached,
+    DnsBind,
+    Vnc,
+    Generic,
+}
+
+@derive(std.Eq)
+pub struct ServiceGuess {
+    pub product: str = ""
+    pub version: str = ""
+    pub detected_os: str = ""
+    pub confidence: str = slime_n_scanner.model.CONF_UNKNOWN
+    pub cpe: str = ""
+    pub probe_used: str = ""
+    pub tls_hint: bool = false
+}
+
+pub fn probe_name(k: ProbeKind) -> str {
+    match k {
+        .HttpGet => "http_get",
+        .Ssh => "ssh_banner",
+        .Ftp => "ftp_banner",
+        .Smtp => "smtp_banner",
+        .Redis => "redis_info",
+        .Mysql => "mysql_handshake",
+        .Postgres => "postgres_startup",
+        .Memcached => "memcached_version",
+        .DnsBind => "dns_version_bind",
+        .Vnc => "vnc_banner",
+        .Generic => "generic_banner",
+    }
+}
+
+fn push_str_bytes(mut out: std.bytes.Bytes, s: str) {
+    out.push_bytes(std.bytes.of_str(s).view_of())
+}
+
+fn push_u16_be(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+}
+
+fn bson_string_doc(key: str, value: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(2) // string
+    push_str_bytes(mut body, key)
+    body.push_byte(0)
+    body.push_u32_le((value.len() + 1).to_u32())
+    push_str_bytes(mut body, value)
+    body.push_byte(0)
+    body.push_byte(0) // document terminator
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((body.len() + 4).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds the probe for one service family; empty means banner-only.
+pub fn probe_payload(k: ProbeKind, host: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match k {
+        .HttpGet => {
+            push_str_bytes(mut out, "GET / HTTP/1.0\r\nHost: $host\r\nUser-Agent: SLIME-N-SCANNER/2.0\r\nConnection: close\r\n\r\n")
+        }
+        .Redis => push_str_bytes(mut out, "INFO server\r\n"),
+        .Memcached => push_str_bytes(mut out, "stats version\r\n"),
+        .Smtp => push_str_bytes(mut out, "EHLO scanner.local\r\n"),
+        .Postgres => {
+            // Startup packet: protocol 196608, user=postgres.
+            let payload = "user\0postgres\0\0"
+            push_u16_be(mut out, 0)
+            push_u16_be(mut out, 8 + 4 + payload.len())
+            out.push_u32_be(196608)
+            push_str_bytes(mut out, payload)
+        }
+        .DnsBind => {
+            // CH TXT query for version.bind.
+            let qname = [7u8, 118, 101, 114, 115, 105, 111, 110, 4, 98, 105, 110, 100, 0]
+            out.push_u16_be(0x1234)
+            out.push_u16_be(0x0100)
+            out.push_u16_be(1)
+            out.push_u16_be(0)
+            out.push_u16_be(0)
+            out.push_u16_be(0)
+            out.push_bytes(qname)
+            push_u16_be(mut out, 16) // TXT
+            push_u16_be(mut out, 3)  // CHAOS
+        }
+        .Vnc => push_str_bytes(mut out, "RFB 003.008\n"),
+        _ => (),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ordered_probes(port: u64) -> Vec<ProbeKind> {
+    let list: Vec<ProbeKind> = []
+    match port {
+        22 | 2222 => list.push(.Ssh),
+        21 => list.push(.Ftp),
+        25 | 587 | 465 => list.push(.Smtp),
+        6379 | 16379 => list.push(.Redis),
+        3306 | 3307 => list.push(.Mysql),
+        5432 => list.push(.Postgres),
+        11211 => list.push(.Memcached),
+        53 => list.push(.DnsBind),
+        5900 | 5901 => list.push(.Vnc),
+        80 | 8080 | 8000 | 8008 | 8888 | 8443 | 9443 | 7001 => list.push(.HttpGet),
+        _ => (),
+    }
+    if !list.contains(.HttpGet) {
+        list.push(.HttpGet)
+    }
+    if !list.contains(.Generic) {
+        list.push(.Generic)
+    }
+    list
+}
+
+pub fn os_hint_from_text(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("ubuntu") { "Ubuntu" }
+    else if lower.contains("debian") { "Debian" }
+    else if lower.contains("centos") { "CentOS" }
+    else if lower.contains("red hat") || lower.contains("rhel") { "Red Hat" }
+    else if lower.contains("fedora") { "Fedora" }
+    else if lower.contains("alpine") { "Alpine" }
+    else if lower.contains("amazon linux") { "Amazon Linux" }
+    else if lower.contains("suse") { "SUSE" }
+    else if lower.contains("windows") || lower.contains("microsoft-iis") { "Windows" }
+    else if lower.contains("freebsd") { "FreeBSD" }
+    else if lower.contains("openbsd") { "OpenBSD" }
+    else if lower.contains("netbsd") { "NetBSD" }
+    else { "" }
+}
+
+pub fn escape_cpe_part(s: str) -> str {
+    s.replace("\\", "\\\\").replace(":", "\\:").replace(" ", "\\ ")
+}
+
+pub fn cpe_for(product: str, version: str) -> str {
+    let key = std.text.ascii_lower_str(product).replace(" ", "_")
+    let (vendor, name) = match key {
+        "apache_httpd" | "httpd" | "apache" => ("apache", "http_server"),
+        "nginx" => ("nginx", "nginx"),
+        "iis" | "microsoft_iis" => ("microsoft", "internet_information_services"),
+        "openssh" => ("openssh", "openssh"),
+        "dropbear" => ("dropbear_ssh_project", "dropbear"),
+        "postfix" => ("postfix", "postfix"),
+        "exim" => ("exim", "exim"),
+        "vsftpd" => ("vsftpd", "vsftpd"),
+        "proftpd" => ("proftpd", "proftpd"),
+        "pure-ftpd" | "pureftpd" => ("pureftpd", "pure-ftpd"),
+        "redis" => ("redis", "redis"),
+        "mysql" => ("oracle", "mysql"),
+        "mariadb" => ("mariadb", "mariadb"),
+        "postgresql" => ("postgresql", "postgresql"),
+        "memcached" => ("memcached", "memcached"),
+        "bind" => ("isc", "bind"),
+        "unbound" => ("nlnetlabs", "unbound"),
+        "vnc" | "tigervnc" => ("tigervnc", "tigervnc"),
+        "tomcat" => ("apache", "tomcat"),
+        "jetty" => ("eclipse", "jetty"),
+        "lighttpd" => ("lighttpd", "lighttpd"),
+        "docker" => ("docker", "docker"),
+        "elasticsearch" => ("elastic", "elasticsearch"),
+        _ => ("", ""),
+    }
+    if vendor.is_empty() {
+        return ""
+    }
+    let v = if version.is_empty() { "*" } else { escape_cpe_part(version) }
+    "cpe:2.3:a:${vendor}:${name}:${v}:*:*:*:*:*:*:*"
+}
+
+fn guess_from(move product: str, version: str, move os_hint: str, conf: str, probe: str) -> ServiceGuess {
+    let v = slime_n_scanner.net.extract_version(version, 32)
+    ServiceGuess {
+        product,
+        version: v.clone(),
+        detected_os: os_hint,
+        confidence: conf.clone(),
+        cpe: cpe_for(product, v),
+        probe_used: probe.clone(),
+        tls_hint: false,
+    }
+}
+
+fn ascii_str(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(if b >= 32 && b <= 126 { b } else { 10 })
+    }
+    out.to_str() ?? ""
+}
+
+fn header_value(text: str, name: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let target = std.text.ascii_lower_str(name)
+    for line in lower.split("\r\n") {
+        if line.starts_with("$target:") {
+            return line[target.len() + 1..].trim().clone()
+        }
+    }
+    for line in lower.split("\n") {
+        if line.starts_with("$target:") {
+            return line[target.len() + 1..].trim().clone()
+        }
+    }
+    ""
+}
+
+fn contains_ci(needle: str, hay: str) -> bool {
+    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
+}
+
+/// Interprets one probe's response. TLS records are reported as hints, never silently dropping
+/// other probes (fixes the unconditional `break` on TLS detection).
+pub fn match_probe(k: ProbeKind, data: [u8]) -> ServiceGuess {
+    let probe = probe_name(k)
+    if slime_n_scanner.tls_inspect.is_tls_record(data) {
+        let g = guess_from("", "", "", slime_n_scanner.model.CONF_UNKNOWN, probe)
+        g.tls_hint = true
+        return g
+    }
+    let text = ascii_str(data)
+    let os = os_hint_from_text(text)
+
+    match k {
+        .HttpGet => {
+            if !text.starts_with("HTTP/") {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let server = header_value(text, "Server")
+            let product = ""
+            let version = ""
+            if contains_ci("apache", server) {
+                product = "Apache httpd"
+                version = slime_n_scanner.net.extract_version(server, 24)
+            } else if contains_ci("nginx", server) {
+                product = "nginx"
+                version = slime_n_scanner.net.extract_version(server, 24)
+            } else if contains_ci("microsoft-iis", server) || contains_ci("iis/", server) {
+                product = "IIS"
+                version = slime_n_scanner.net.extract_version(server, 24)
+            } else if contains_ci("lighttpd", server) {
+                product = "lighttpd"
+                version = slime_n_scanner.net.extract_version(server, 24)
+            } else if contains_ci("tomcat", server) {
+                product = "Tomcat"
+                version = slime_n_scanner.net.extract_version(server, 24)
+            } else if contains_ci("jetty", server) {
+                product = "Jetty"
+                version = slime_n_scanner.net.extract_version(server, 24)
+            } else if !server.is_empty() {
+                product = server.split("/")[0].trim().clone()
+                version = slime_n_scanner.net.extract_version(server, 24)
+            }
+            if product.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from(move product, version, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .Ssh => {
+            if !text.starts_with("SSH-") {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let banner = text.split("\r\n")[0]
+            let product = "SSH"
+            if contains_ci("openssh", banner) { product = "OpenSSH" }
+            else if contains_ci("dropbear", banner) { product = "Dropbear" }
+            else if contains_ci("libssh", banner) { product = "libssh" }
+            else if contains_ci("paramiko", banner) { product = "Paramiko" }
+            let version = slime_n_scanner.net.extract_version(banner, 24)
+            guess_from(move product, version, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .Ftp => {
+            if !text.starts_with("220") {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let product = ""
+            if contains_ci("vsftpd", text) { product = "vsftpd" }
+            else if contains_ci("proftpd", text) { product = "ProFTPD" }
+            else if contains_ci("pure-ftpd", text) { product = "Pure-FTPd" }
+            else if contains_ci("filezilla", text) { product = "FileZilla" }
+            else if contains_ci("microsoft ftp service", text) { product = "IIS" }
+            if product.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let version = if product == "IIS" { "" } else { text }
+            guess_from(move product, version, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .Smtp => {
+            if !text.starts_with("220") {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let product = ""
+            if contains_ci("postfix", text) { product = "Postfix" }
+            else if contains_ci("exim", text) { product = "Exim" }
+            else if contains_ci("sendmail", text) { product = "Sendmail" }
+            else if contains_ci("microsoft esmtp", text) { product = "Exchange" }
+            else if contains_ci("dovecot", text) { product = "Dovecot" }
+            if product.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from(move product, text, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .Redis => {
+            // Bug fix: `-ERR ...` is a RESP error, not a Redis INFO response.
+            if text.starts_with("-ERR") || text.starts_with("-NOAUTH") || !contains_ci("redis_version:", text) {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let version = header_value(text, "redis_version")
+            if version.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from("Redis", version, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .Mysql => {
+            if data.len() < 5 || data[0] != 10 {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let end = 1
+            while end < data.len() && data[end] != 0 {
+                end += 1
+            }
+            if end <= 1 {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let banner = ascii_str(data[1..end])
+            let product = if contains_ci("mariadb", banner) { "MariaDB" } else if contains_ci("mysql", banner) || slime_n_scanner.net.extract_version(banner, 24) != "" { "MySQL" } else { "" }
+            if product.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from(move product, banner, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .Postgres => {
+            if text.len() < 8 || !(text.starts_with("E") || text.starts_with("FATAL")) {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let version = slime_n_scanner.net.extract_version(text, 24)
+            if version.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from("PostgreSQL", version, os, slime_n_scanner.model.CONF_MEDIUM, probe)
+        }
+        .Memcached => {
+            if !text.starts_with("VERSION") {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from("memcached", text, os, slime_n_scanner.model.CONF_HIGH, probe)
+        }
+        .DnsBind => {
+            let lower = std.text.ascii_lower_str(text)
+            let product = ""
+            if lower.contains("bind") { product = "BIND" }
+            else if lower.contains("unbound") { product = "Unbound" }
+            else if lower.contains("nsd") { product = "NSD" }
+            else if lower.contains("powerdns") { product = "PowerDNS" }
+            if product.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from(move product, text, os, slime_n_scanner.model.CONF_MEDIUM, probe)
+        }
+        .Vnc => {
+            if !text.starts_with("RFB") {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from("VNC", text, os, slime_n_scanner.model.CONF_MEDIUM, probe)
+        }
+        .Generic => {
+            if text.len() < 3 {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            let first = text.split("\r\n")[0]
+            let product = ""
+            if contains_ci("apache", first) { product = "Apache httpd" }
+            else if contains_ci("nginx", first) { product = "nginx" }
+            else if contains_ci("ssh-", first) { product = "SSH" }
+            else if contains_ci("mysql", first) { product = "MySQL" }
+            else if contains_ci("smtp", first) { product = "SMTP" }
+            else if contains_ci("ftp", first) { product = "FTP" }
+            else if contains_ci("redis", first) { product = "Redis" }
+            if product.is_empty() {
+                return ServiceGuess { probe_used: probe.clone(), ..ServiceGuess {} }
+            }
+            guess_from(move product, first, os, slime_n_scanner.model.CONF_LOW, probe)
+        }
+    }
+}

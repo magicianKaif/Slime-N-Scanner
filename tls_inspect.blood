@@ -1,0 +1,525 @@
+/// TLS detection, TLS 1.3 handshake validation, and bounded X.509 DER inspection.
+namespace slime_n_scanner.tls_inspect
+
+pub fn is_tls_record(data: [u8]) -> bool {
+    data.len() >= 3 && data[1] == 3 && data[0] >= 20 && data[0] <= 23
+}
+
+fn u16_be(b0: u8, b1: u8) -> u64 {
+    (b0.to_u64() << 8) | b1.to_u64()
+}
+
+fn u24_be(b0: u8, b1: u8, b2: u8) -> u64 {
+    (b0.to_u64() << 16) | (b1.to_u64() << 8) | b2.to_u64()
+}
+
+fn push_u16_be(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+}
+
+fn push_u24_be(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(((n >> 16) & 255).to_u8())
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+}
+
+/// Builds a compact TLS 1.2/1.3 ClientHello with SNI, safe for any host name.
+pub fn client_hello(host: str) -> Vec<u8> {
+    let name = std.bytes.of_str(host)
+    let ext = std.bytes.Bytes.new()
+    if !name.is_empty() && name.len() <= 255 {
+        let sni = std.bytes.Bytes.new()
+        push_u16_be(mut sni, name.len() + 3)
+        sni.push_byte(0)
+        push_u16_be(mut sni, name.len())
+        sni.push_bytes(name.view_of())
+        push_u16_be(mut ext, 0)
+        push_u16_be(mut ext, sni.len())
+        ext.push_bytes(sni.view_of())
+    }
+    // supported_versions: TLS 1.3 then TLS 1.2
+    push_u16_be(mut ext, 43)
+    push_u16_be(mut ext, 3)
+    ext.push_byte(2)
+    ext.push_byte(3)
+    ext.push_byte(4)
+    ext.push_byte(3)
+    ext.push_byte(3)
+    // supported_groups: x25519, secp256r1
+    push_u16_be(mut ext, 10)
+    push_u16_be(mut ext, 6)
+    ext.push_byte(0)
+    ext.push_byte(4)
+    ext.push_u16_be(29)
+    ext.push_u16_be(23)
+
+    let body = std.bytes.Bytes.new()
+    body.push_byte(3)
+    body.push_byte(3) // legacy_version = TLS 1.2
+    for i in 0..32 {
+        body.push_byte(0)
+    }
+    body.push_byte(0) // empty session id
+    let suites: [u64; 8] = [49199, 49200, 156, 157, 47, 53, 10, 255]
+    push_u16_be(mut body, suites.len() * 2)
+    for s in suites {
+        push_u16_be(mut body, s)
+    }
+    body.push_byte(1)
+    body.push_byte(0) // null compression
+    push_u16_be(mut body, ext.len())
+    body.push_bytes(ext.view_of())
+
+    let hs = std.bytes.Bytes.new()
+    hs.push_byte(1) // ClientHello
+    push_u24_be(mut hs, body.len())
+    hs.push_bytes(body.view_of())
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22) // Handshake
+    rec.push_byte(3)
+    rec.push_byte(1)
+    push_u16_be(mut rec, hs.len())
+    rec.push_bytes(hs.view_of())
+    std.bytes.Bytes.into_vec(move rec)
+}
+
+/// Parses the first ServerHello record from a TLS server response.
+@derive(std.Eq)
+pub struct ServerHelloInfo {
+    pub version: str = ""
+    pub cipher_suite: str = ""
+    pub is_tls: bool = false
+}
+
+fn cipher_name(code: u64) -> str {
+    match code {
+        49199 => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        49200 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        156 => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        157 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        47 => "TLS_RSA_WITH_AES_128_CBC_SHA",
+        53 => "TLS_RSA_WITH_AES_256_CBC_SHA",
+        10 => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+        4865 => "TLS_AES_128_GCM_SHA256",
+        4866 => "TLS_AES_256_GCM_SHA384",
+        4867 => "TLS_CHACHA20_POLY1305_SHA256",
+        _ => "UNKNOWN($code)",
+    }
+}
+
+pub fn parse_server_hello(data: [u8]) -> ServerHelloInfo {
+    let out = ServerHelloInfo {}
+    if data.len() < 47 || !is_tls_record(data) {
+        return out
+    }
+    let rec_len = u16_be(data[3], data[4])
+    if rec_len < 42 || data.len() < 5 + rec_len {
+        return out
+    }
+    let hs_len = u24_be(data[6], data[7], data[8])
+    let rec_end = 5 + rec_len
+    if hs_len < 38 || 9 + hs_len > rec_end || data[5] != 2 {
+        return out
+    }
+    out.is_tls = true
+    let legacy_minor = data[10]
+    let sid_len = data[43].to_u64()
+    let cipher_pos = 44 + sid_len
+    if cipher_pos + 3 > rec_end { out.is_tls = false; return out }
+    let cipher = u16_be(data[cipher_pos], data[cipher_pos + 1])
+    out.cipher_suite = cipher_name(cipher)
+    out.version = if legacy_minor == 1 { "TLS 1.0" } else if legacy_minor == 2 { "TLS 1.1" } else if legacy_minor == 3 { "TLS 1.2" } else { "SSL/TLS" }
+    // Look at the supported_versions extension (0x002b), which overrides legacy_version.
+    let ext_len_pos = cipher_pos + 3
+    if ext_len_pos + 2 <= rec_end {
+        let ext_len = u16_be(data[ext_len_pos], data[ext_len_pos + 1])
+        let at = ext_len_pos + 2
+        let end = std.num.min(at + ext_len, rec_end)
+        while at + 4 <= end {
+            let typ = u16_be(data[at], data[at + 1])
+            let len = u16_be(data[at + 2], data[at + 3])
+            let val = at + 4
+            if val + len > end { break }
+            if typ == 43 && len >= 3 && data[val] == 2 {
+                let chosen = u16_be(data[val + 1], data[val + 2])
+                out.version = if chosen == 772 { "TLS 1.3" } else if chosen == 771 { "TLS 1.2" } else if chosen == 770 { "TLS 1.1" } else if chosen == 769 { "TLS 1.0" } else { "TLS (unknown)" }
+                break
+            }
+            at = val + len
+        }
+    }
+    out
+}
+
+/// One bounded DER TLV header. `end` is the first byte after the value.
+@derive(Copy)
+struct Tlv {
+    tag: u8,
+    start: u64,
+    end: u64,
+    ok: bool,
+}
+
+fn tlv_at(data: [u8], pos: u64) -> Tlv {
+    let out = Tlv { tag: 0, start: 0, end: 0, ok: false }
+    if pos + 2 > data.len() {
+        return out
+    }
+    let tag = data[pos]
+    let len0 = data[pos + 1]
+    let val = pos + 2
+    let len = if len0 < 128 {
+        len0.to_u64()
+    } else {
+        let n = (len0 & 127).to_u64()
+        if n == 0 || n > 4 || val + n > data.len() {
+            return out
+        }
+        let acc: u64 = 0
+        let i = 0
+        while i < n {
+            acc = (acc << 8) | data[val + i].to_u64()
+            i += 1
+        }
+        val += n
+        acc
+    }
+    let end = val + len
+    if end > data.len() {
+        return out
+    }
+    Tlv { tag, start: val, end, ok: true }
+}
+
+fn ascii_of(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in data {
+        out.push_byte(if b >= 32 && b <= 126 { b } else { 32 })
+    }
+    out.to_str() ?? ""
+}
+
+fn first_oid_is(data: [u8], start: u64, end: u64, oid: [u8]) -> bool {
+    if start + oid.len() > end {
+        return false
+    }
+    let i = 0
+    while i < oid.len() {
+        if data[start + i] != oid[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Extracts the CommonName from an X.509 Name (SEQUENCE of RDN SETs).
+pub fn x509_name_cn(data: [u8]) -> str {
+    let top = tlv_at(data, 0)
+    if !top.ok || top.tag != 48 {
+        return ""
+    }
+    let pos = top.start
+    while pos < top.end {
+        let rdn = tlv_at(data, pos)
+        if !rdn.ok {
+            break
+        }
+        if rdn.tag == 49 {
+            let apos = rdn.start
+            while apos < rdn.end {
+                let attr = tlv_at(data, apos)
+                if !attr.ok {
+                    break
+                }
+                if attr.tag == 48 {
+                    let oid = tlv_at(data, attr.start)
+                    if oid.ok && oid.tag == 6 && first_oid_is(data, oid.start, oid.end, [85, 4, 3]) {
+                        let val = tlv_at(data, oid.end)
+                        if val.ok && (val.tag == 12 || val.tag == 19 || val.tag == 22 || val.tag == 30) {
+                            return ascii_of(data[val.start..val.end]).trim()
+                        }
+                    }
+                }
+                apos = attr.end
+            }
+        }
+        pos = rdn.end
+    }
+    ""
+}
+
+fn format_asn1_time(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() == 13 {
+        "20${s[0..2]}-${s[2..4]}-${s[4..6]}T${s[6..8]}:${s[8..10]}:${s[10..12]}Z"
+    } else if s.len() >= 15 && s.ends_with("Z") {
+        "${s[0..4]}-${s[4..6]}-${s[6..8]}T${s[8..10]}:${s[10..12]}:${s[12..14]}Z"
+    } else {
+        s
+    }
+}
+
+@derive(std.Eq)
+pub struct CertSummary {
+    pub subject: str = ""
+    pub issuer: str = ""
+    pub not_before: str = ""
+    pub not_after: str = ""
+    pub sans: Vec<str> = []
+}
+
+/// Parses the leaf DER certificate from a TLS 1.2 Certificate message.
+pub fn x509_summary(der: [u8]) -> CertSummary {
+    let out = CertSummary {}
+    let cert = tlv_at(der, 0)
+    if !cert.ok || cert.tag != 48 {
+        return out
+    }
+    let tbs = tlv_at(der, cert.start)
+    if !tbs.ok || tbs.tag != 48 {
+        return out
+    }
+    let pos = tbs.start
+    let first = tlv_at(der, pos)
+    if first.ok && first.tag == 160 {
+        pos = first.end // optional explicit version
+    }
+    let serial = tlv_at(der, pos)
+    if !serial.ok {
+        return out
+    }
+    let sigalg = tlv_at(der, serial.end)
+    if !sigalg.ok {
+        return out
+    }
+    let issuer = tlv_at(der, sigalg.end)
+    if !issuer.ok {
+        return out
+    }
+    let validity = tlv_at(der, issuer.end)
+    if !validity.ok {
+        return out
+    }
+    let subject = tlv_at(der, validity.end)
+    if !subject.ok {
+        return out
+    }
+    out.subject = x509_name_cn(der[subject.start..subject.end])
+    out.issuer = x509_name_cn(der[issuer.start..issuer.end])
+    let t1 = tlv_at(der, validity.start)
+    if t1.ok && (t1.tag == 23 || t1.tag == 24) {
+        out.not_before = format_asn1_time(ascii_of(der[t1.start..t1.end]))
+        let t2 = tlv_at(der, t1.end)
+        if t2.ok && (t2.tag == 23 || t2.tag == 24) {
+            out.not_after = format_asn1_time(ascii_of(der[t2.start..t2.end]))
+        }
+    }
+    // Walk to extensions ([3] EXPLICIT, tag 0xa3) and extract SAN names.
+    let spki = tlv_at(der, subject.end)
+    if !spki.ok {
+        return out
+    }
+    let p = spki.end
+    while p < tbs.end {
+        let field = tlv_at(der, p)
+        if !field.ok {
+            break
+        }
+        if field.tag == 163 {
+            let exts = tlv_at(der, field.start)
+            if exts.ok && exts.tag == 48 {
+                let ep = exts.start
+                while ep < exts.end {
+                    let ext = tlv_at(der, ep)
+                    if !ext.ok {
+                        break
+                    }
+                    if ext.tag == 48 {
+                        let oid = tlv_at(der, ext.start)
+                        if oid.ok && oid.tag == 6 && first_oid_is(der, oid.start, oid.end, [85, 29, 17]) {
+                            let wrapper = tlv_at(der, oid.end)
+                            if wrapper.ok && wrapper.tag == 4 {
+                                let names = tlv_at(der, wrapper.start)
+                                if names.ok && names.tag == 48 {
+                                    let np = names.start
+                                    while np < names.end {
+                                        let gn = tlv_at(der, np)
+                                        if !gn.ok {
+                                            break
+                                        }
+                                        if gn.tag == 130 || gn.tag == 134 || gn.tag == 129 {
+                                            out.sans.push(ascii_of(der[gn.start..gn.end]))
+                                        }
+                                        np = gn.end
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ep = ext.end
+                }
+            }
+            break
+        }
+        p = field.end
+    }
+    out
+}
+
+/// Scans TLS records for a plaintext Certificate handshake message (TLS 1.2).
+pub fn extract_tls12_leaf(data: [u8]) -> CertSummary {
+    let off: u64 = 0
+    while off + 5 <= data.len() && is_tls_record(data[off..]) {
+        let rlen = u16_be(data[off + 3], data[off + 4])
+        let rend = std.num.min(off + 5 + rlen, data.len())
+        let ctype = data[off]
+        let hstart = off + 5
+        if ctype == 22 && hstart + 4 <= rend && data[hstart] == 11 {
+            let hlen = u24_be(data[hstart + 1], data[hstart + 2], data[hstart + 3])
+            let p = hstart + 4
+            let end = std.num.min(p + hlen, rend)
+            if p + 3 <= end {
+                let list_len = u24_be(data[p], data[p + 1], data[p + 2])
+                if p + 3 + 3 <= end && list_len >= 3 {
+                    let clen = u24_be(data[p + 3], data[p + 4], data[p + 5])
+                    let der = data[p + 6..std.num.min(p + 6 + clen, end)]
+                    return x509_summary(der)
+                }
+            }
+        }
+        off = rend
+    }
+    CertSummary {}
+}
+
+fn cert_fault_label(f: tls.CertError) -> str {
+    match f {
+        .UnknownIssuer => "SELF_SIGNED_OR_UNTRUSTED",
+        .Expired => "EXPIRED_CERTIFICATE",
+        .NotYetValid => "NOT_YET_VALID_CERTIFICATE",
+        .NameMismatch => "HOSTNAME_MISMATCH",
+        .BadEncoding | .NotVersion3 | .BadSignature | .NotCa | .CaAsLeaf | .KeyUsage | .ExtendedKeyUsage | .UnknownCriticalExtension | .NameConstraints | .ConstraintBudget | .SignatureBudget | .PathLenExceeded | .ChainTooDeep => "INVALID_CERTIFICATE",
+        _ => "UNSUPPORTED_CERTIFICATE",
+    }
+}
+
+fn classify_tls_error(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => cert_fault_label(fault),
+        .Alert { .. } => "TLS_ALERT",
+        .Protocol { .. } => "TLS_PROTOCOL_ERROR",
+        .Truncated { .. } => "TLS_TRUNCATED",
+        .Io { .. } => "TLS_IO_ERROR",
+        .Disabled => "TLS_UNAVAILABLE",
+    }
+}
+
+fn make_seed() -> [u8; 32] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) ?? std.bytes.of_str("slime-n-scanner-fallback-seed!!")
+    [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]
+}
+
+fn load_roots(cafile: str) -> tls.TrustStore needs { std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
+    if !cafile.is_empty() {
+        let pem = try { std.sys.Fs.read(cafile)? } catch {
+            std.sys.IoError { .. } => return tls.TrustStore.new()
+        }
+        (try { tls.TrustStore.from_pem(pem.view_of())? } catch { e => { std.sys.Stdio.eprintln("Custom CA bundle rejected: ${e}"); tls.TrustStore.new() } })
+    } else {
+        (try { tls.TrustStore.system()? } catch { e => { std.sys.Stdio.eprintln("System TLS roots unavailable: ${e}"); tls.TrustStore.new() } })
+    }
+}
+
+/// Full TLS 1.3 handshake probe plus a TLS 1.2 certificate probe for legacy servers.
+pub fn inspect_tls(ip: str, port: u64, host: str, timeout: f64, cafile: str, host_is_ip: bool) -> slime_n_scanner.model.TlsInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls } {
+    let info = slime_n_scanner.model.TlsInfo {}
+    let name = if host.is_empty() { ip } else { host }
+    let roots = load_roots(cafile)
+    let timeout_ms = (std.f64.clamp(timeout, 0.1, 120.0) * 1000.0).round().to_u64()
+    let addr = match slime_n_scanner.net.socket_addr(ip, port) { .Some(a) => a, .None => return info }
+    let ts = std.os.Timespec { sec: timeout.floor().to_i64(), nsec: 0 }
+    let server_name = (try { tls.ServerName.parse(name)? } catch { tls.BadServerName { .. } => return info })
+    let fd = try { std.sys.Net.connect(addr, .Some(ts))? } catch { std.sys.IoError { .. } => return info }
+
+    let cfg = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
+    let now = std.sys.Clock.wall()
+    let now_ms = std.sys.Clock.now() / 1000000
+    let seed = make_seed()
+    let hs = try { tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms)? } catch {
+        e => {
+            info.classification = classify_tls_error(e)
+            info.is_tls = true
+            info.notes.push("TLS 1.3 handshake: ${e}")
+            return legacy_probe(ip, port, name, timeout_ms, move info)
+        }
+    }
+    let drive = try { tls.io.Handshake.advance(move hs)? } catch {
+        e => {
+            info.classification = classify_tls_error(e)
+            info.is_tls = true
+            info.notes.push("TLS 1.3 handshake: ${e}")
+            return legacy_probe(ip, port, name, timeout_ms, move info)
+        }
+    }
+    match drive {
+        .Open { stream } => {
+            info.is_tls = true
+            info.version = "TLS 1.3"
+            info.classification = "VALID"
+            info.alpn = stream.alpn() ?? ""
+            let wire = tls.io.Stream.close_notify(move stream)
+            tls.io.Wire.close(move wire)
+            info
+        }
+        .Waiting { hs } => {
+            tls.io.Handshake.close(move hs)
+            info.is_tls = true
+            info.classification = "TLS_TIMEOUT"
+            legacy_probe(ip, port, name, timeout_ms, move info)
+        }
+    }
+}
+
+/// Detects TLS 1.2 / legacy TLS and extracts certificate fields when available.
+fn legacy_probe(ip: str, port: u64, name: str, timeout_ms: u64, move info: slime_n_scanner.model.TlsInfo) -> slime_n_scanner.model.TlsInfo needs { std.sys.Net, std.sys.Poll } {
+    let result = info
+    let addr = match slime_n_scanner.net.socket_addr(ip, port) { .Some(a) => a, .None => return result }
+    let ts = std.os.Timespec { sec: (timeout_ms / 1000).to_i64() + 1, nsec: 0 }
+    let fd = try { std.sys.Net.connect(addr, .Some(ts))? } catch { std.sys.IoError { .. } => return result }
+    let hello = client_hello(name)
+    let data = slime_n_scanner.net.send_and_read(fd, hello.view_of(), 16384, timeout_ms)
+    std.sys.Net.close(move fd) ?? ()
+    let sh = parse_server_hello(data.view_of())
+    if !sh.is_tls {
+        return result
+    }
+    result.is_tls = true
+    if result.version.is_empty() {
+        result.version = sh.version
+    }
+    if result.cipher_suite.is_empty() {
+        result.cipher_suite = sh.cipher_suite
+    }
+    let cert = extract_tls12_leaf(data.view_of())
+    if !cert.subject.is_empty() || !cert.issuer.is_empty() {
+        result.subject = cert.subject
+        result.issuer = cert.issuer
+        result.not_before = cert.not_before
+        result.not_after = cert.not_after
+        result.san = cert.sans
+        result.chain_len = 1
+        if result.classification == "NONE" {
+            result.classification = "UNVERIFIED_LEGACY_TLS"
+            result.notes.push("TLS 1.2/legacy certificate parsed; chain not verified")
+        }
+    }
+    result
+}

@@ -1,0 +1,269 @@
+/// CLI configuration, validation, and port selection for SLIME N SCANNER (Blood edition).
+namespace slime_n_scanner.config
+
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+pub struct ScanConfig {
+    pub target: str = ""
+    pub ports_spec: str = "common"
+    pub timeout: f64 = 2.0
+    pub threads: u64 = 50
+    pub retries: u64 = 1
+    pub delay: f64 = 0.0
+    pub cache_ttl: u64 = 86400
+    pub no_cve: bool = false
+    pub severity: str = "LOW"
+    pub api_key: str = ""
+    pub json_out: str = ""
+    pub html_out: str = ""
+    pub verbose: bool = false
+    pub cafile: str = ""
+    pub self_test: bool = false
+    pub help: bool = false
+    pub ports: Vec<u64> = []
+}
+
+/// High-value ports kept even when the default profile is capped at 1000.
+pub fn common_ports() -> Vec<u64> {
+    let raw = "21,22,23,25,53,80,110,111,135,139,143,443,445,465,587,636,993,995,1080,1194,1433,1434,1521,1723,1883,2049,2082,2083,2086,2087,2095,2096,2121,2181,2222,2375,2376,3000,3001,3128,3268,3269,3306,3307,3389,4000,4001,4444,4848,5000,5001,5432,5601,5672,5900,5901,6000,6001,6379,6443,6667,7001,7002,7070,7443,7474,7777,8000,8001,8008,8009,8080,8081,8082,8083,8084,8085,8086,8087,8088,8089,8090,8161,8443,8444,8500,8888,8983,9000,9001,9042,9090,9091,9092,9200,9300,9418,9443,9999,10000,10250,10255,11211,15672,16379,27017,27018,28017,50000,50070,61616"
+    let out: Vec<u64> = []
+    for part in raw.split(",") {
+        out.push(std.num.parse_u64(part) ?? 0)
+    }
+    out
+}
+
+/// High-value ports first, then the lowest remaining ports, capped at `limit` and sorted.
+pub fn top_ports(limit: u64) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    let seen = std.Set.new<u64>()
+    for p in common_ports() {
+        if seen.insert(p) {
+            selected.push(p)
+        }
+    }
+    let port: u64 = 1
+    while selected.len() < limit && port <= 65535 {
+        if seen.insert(port) {
+            selected.push(port)
+        }
+        port += 1
+    }
+    selected.sort()
+    if selected.len() > limit {
+        selected.slice(0, limit)
+    } else {
+        selected
+    }
+}
+
+pub fn parse_port_spec(spec_raw: str) -> Vec<u64> fails { ConfigError } {
+    let spec = std.text.ascii_lower_str(spec_raw.trim())
+    if spec == "common" {
+        return common_ports()
+    }
+    if spec == "top1000" {
+        return top_ports(1000)
+    }
+    if spec == "full" {
+        let all: Vec<u64> = []
+        for p in 1..=65535 {
+            all.push(p)
+        }
+        return all
+    }
+    if spec.is_empty() {
+        fail ConfigError { message: "Empty port specification" }
+    }
+    let seen = std.Set.new<u64>()
+    let ports: Vec<u64> = []
+    for part in spec.split(",") {
+        let piece = part.trim()
+        if piece.is_empty() {
+            fail ConfigError { message: "Empty port specification in '$spec_raw'" }
+        }
+        if piece.contains("-") {
+            let bounds = piece.split("-")
+            if bounds.len() != 2 {
+                fail ConfigError { message: "Invalid port range '$piece'" }
+            }
+            let start = std.num.parse_u64(bounds[0].trim()) catch {
+                _ => fail ConfigError { message: "Invalid port range '$piece'" }
+            }
+            let end = std.num.parse_u64(bounds[1].trim()) catch {
+                _ => fail ConfigError { message: "Invalid port range '$piece'" }
+            }
+            if start < 1 || end > 65535 || start > end {
+                fail ConfigError { message: "Port range out of bounds (1-65535): '$piece'" }
+            }
+            for p in start..=end {
+                if seen.insert(p) {
+                    ports.push(p)
+                }
+            }
+        } else {
+            let p = std.num.parse_u64(piece) catch {
+                _ => fail ConfigError { message: "Invalid port specification '$piece'" }
+            }
+            if p < 1 || p > 65535 {
+                fail ConfigError { message: "Port out of bounds (1-65535): $p" }
+            }
+            if seen.insert(p) {
+                ports.push(p)
+            }
+        }
+    }
+    ports.sort()
+    ports
+}
+
+/// Rejects NaN and infinity as well as out-of-range numbers.
+pub fn validate_config(c: ScanConfig) -> () fails { ConfigError } {
+    if !std.f64.is_finite(c.timeout) || c.timeout <= 0.0 || c.timeout > 120.0 {
+        fail ConfigError { message: "Timeout must be a finite number > 0 and <= 120 seconds" }
+    }
+    if c.threads < 1 || c.threads > 500 {
+        fail ConfigError { message: "Threads must be between 1 and 500" }
+    }
+    if c.retries > 10 {
+        fail ConfigError { message: "Retries must be between 0 and 10" }
+    }
+    if !std.f64.is_finite(c.delay) || c.delay < 0.0 || c.delay > 10.0 {
+        fail ConfigError { message: "Delay must be a finite number between 0 and 10 seconds" }
+    }
+    let sev = std.text.ascii_upper_str(c.severity)
+    if sev != "LOW" && sev != "MEDIUM" && sev != "HIGH" && sev != "CRITICAL" {
+        fail ConfigError { message: "Severity must be LOW, MEDIUM, HIGH, or CRITICAL" }
+    }
+    if c.target.is_empty() && !c.self_test && !c.help {
+        fail ConfigError { message: "A target IP || hostname is required" }
+    }
+}
+
+pub fn help_text() -> str {
+    r#"SLIME N SCANNER v2.0 (Blood edition) — Accuracy-First Network Recon & CVE Assessment
+
+Usage: slime_n_scanner <target> [options]
+
+Options:
+  --ports SPEC        common (default), top1000, full, or 22,80,8000-8010
+  --timeout SECONDS   connect timeout, 0 < t <= 120 (default 2)
+  --threads N         parallel workers, 1..500 (default 50)
+  --retries N         connect retries per port, 0..10 (default 1)
+  --delay SECONDS     inter-port delay, 0..10 (default 0)
+  --cache-ttl SECONDS CVE cache lifetime (default 86400)
+  --no-cve            disable NVD CVE lookup
+  --severity LEVEL    minimum reported severity: LOW, MEDIUM, HIGH, or CRITICAL
+  --api-key KEY       NVD API key (or NVD_API_KEY env var / .env file)
+  --json PATH         write JSON report
+  --html PATH         write HTML report
+  --cafile PATH       custom CA bundle for TLS verification
+  --verbose           print diagnostic details
+  --self-test         run built-in correctness checks
+  --help              show this help
+"#
+}
+
+fn read_env_api_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let from_env = std.sys.Env.var("NVD_API_KEY") ?? ""
+    if !from_env.is_empty() {
+        return from_env.trim()
+    }
+    // Check both the working directory and the package directory (fixes script-dir-only lookup).
+    for path in [".env", "package.blood.env"] {
+        let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let contents = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Could not read API key file '$path'; continuing without its value")
+                ""
+            }
+        }
+        for line in contents.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("NVD_API_KEY=") {
+                let key = trimmed[12..].trim()
+                if !key.is_empty() {
+                    return key
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_args(move args: Vec<str>) -> ScanConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    let c = ScanConfig {}
+    c.api_key = read_env_api_key()
+    let i = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            c.help = true
+        } else if a == "--self-test" {
+            c.self_test = true
+        } else if a == "--no-cve" {
+            c.no_cve = true
+        } else if a == "--verbose" || a == "-v" {
+            c.verbose = true
+        } else if a.starts_with("--") {
+            if i + 1 >= args.len() {
+                fail ConfigError { message: "Missing value for $a" }
+            }
+            let v: str = args[i + 1].clone()
+            i += 1
+            if a == "--ports" || a == "-p" {
+                c.ports_spec = v
+            } else if a == "--timeout" {
+                c.timeout = parse_finite_f64(v, "--timeout")?
+            } else if a == "--delay" {
+                c.delay = parse_finite_f64(v, "--delay")?
+            } else if a == "--threads" {
+                c.threads = parse_u64(v, "--threads")?
+            } else if a == "--retries" {
+                c.retries = parse_u64(v, "--retries")?
+            } else if a == "--cache-ttl" {
+                c.cache_ttl = parse_u64(v, "--cache-ttl")?
+            } else if a == "--severity" {
+                c.severity = std.text.ascii_upper_str(v)
+            } else if a == "--api-key" {
+                c.api_key = v.trim()
+            } else if a == "--json" {
+                c.json_out = v
+            } else if a == "--html" {
+                c.html_out = v
+            } else if a == "--cafile" {
+                c.cafile = v
+            } else {
+                fail ConfigError { message: "Unknown option '$a'" }
+            }
+        } else if c.target.is_empty() {
+            c.target = a.trim()
+        } else {
+            fail ConfigError { message: "Unexpected argument '$a'" }
+        }
+        i += 1
+    }
+    c.ports = parse_port_spec(c.ports_spec)?
+    validate_config(c)?
+    c
+}
+
+fn parse_u64(raw: str, name: str) -> u64 fails { ConfigError } {
+    std.num.parse_u64(raw.trim()) catch {
+        _ => fail ConfigError { message: "$name must be a non-negative integer (got '$raw')" }
+    }
+}
+
+fn parse_finite_f64(raw: str, name: str) -> f64 fails { ConfigError } {
+    let n = std.num.parse_f64(raw.trim()) catch {
+        _ => fail ConfigError { message: "$name must be a finite number (got '$raw')" }
+    }
+    if !std.f64.is_finite(n) {
+        fail ConfigError { message: "$name must be a finite number (got '$raw')" }
+    }
+    n
+}
